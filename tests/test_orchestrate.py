@@ -41,7 +41,7 @@ class Base(unittest.TestCase):
             "verify_cmd": None,
         }
         cfg.update(extra)
-        (self.root / "orchestrator.json").write_text(json.dumps(cfg))
+        (self.root / "orchestrator" / "config.json").write_text(json.dumps(cfg))
 
     def plan(self, agent, steps):
         (self.root / ".fake" / f"{agent}.json").write_text(json.dumps(steps))
@@ -55,13 +55,13 @@ class Base(unittest.TestCase):
         subprocess.run(["git", "commit", "-qm", "test setup", "--allow-empty"], cwd=self.root, check=True)
 
     def run_it(self):
-        if not (self.root / ".orchestrator" / "state.json").exists():
+        if not (self.root / "orchestrator" / "local" / "state.json").exists():
             self.commit_all()  # as a user would: commit SPEC.md and config before a fresh run
         o.cmd_run(type("A", (), {"project": str(self.root), "reset": False}))
-        return json.loads((self.root / ".orchestrator" / "state.json").read_text())
+        return json.loads((self.root / "orchestrator" / "local" / "state.json").read_text())
 
     def outbox(self):
-        return (self.root / ".orchestrator" / "outbox.log").read_text()
+        return (self.root / "orchestrator" / "local" / "outbox.log").read_text()
 
 
 class TestLoop(Base):
@@ -141,15 +141,15 @@ class TestLoop(Base):
             finding("Retry policy", ambiguous=True, q="Retry 3x or fail fast?")]}}, CLEAN])
         st = self.run_it()
         self.assertEqual(st["status"], "done")
-        qtext = (self.root / "QUESTIONS.md").read_text()
+        qtext = (self.root / "orchestrator" / "QUESTIONS.md").read_text()
         self.assertIn("## Q1 [open]", qtext)
         self.assertIn("Q1 needs your answer", self.outbox())
         # human answers, then reruns -> fix pass carries the answer
-        (self.root / "QUESTIONS.md").write_text(qtext.replace("<!-- your answer -->", "Fail fast."))
+        (self.root / "orchestrator" / "QUESTIONS.md").write_text(qtext.replace("<!-- your answer -->", "Fail fast."))
         st = self.run_it()
         self.assertEqual(st["status"], "done")
         self.assertIn("ANSWER: Fail fast.", self.prompts("A"))
-        self.assertIn("## Q1 [applied]", (self.root / "QUESTIONS.md").read_text())
+        self.assertIn("## Q1 [applied]", (self.root / "orchestrator" / "QUESTIONS.md").read_text())
 
     def test_failed_run_resumes_failed_phase(self):
         self.plan("A", [OK_BUILD, {"say": "broken"}])
@@ -169,14 +169,14 @@ class TestLoop(Base):
             f.unlink()
         self.plan("A", [{"report": {"summary": "s", "questions": ["Second?"]}}])
         o.cmd_run(type("A", (), {"project": str(self.root), "reset": True}))
-        q = (self.root / "QUESTIONS.md").read_text()
+        q = (self.root / "orchestrator" / "QUESTIONS.md").read_text()
         self.assertIn("## Q1 [open]", q)
         self.assertIn("## Q2 [open]", q)
 
     def test_resume_from_saved_phase(self):
         self.plan("A", [OK_BUILD])
         self.plan("B", [CLEAN])
-        sd = self.root / ".orchestrator"
+        sd = self.root / "orchestrator" / "local"
         sd.mkdir(exist_ok=True)
         p = o.Project(self.root)
         p.state.update({"status": "running", "phase": "review"})
@@ -201,7 +201,7 @@ class TestAutoVerify(Base):
         self.config({"verify_cmd": "auto"})
 
     def state(self):
-        return json.loads((self.root / ".orchestrator" / "state.json").read_text())
+        return json.loads((self.root / "orchestrator" / "local" / "state.json").read_text())
 
     def test_proposed_accepted_and_frozen(self):
         self.plan("A", [build_with(UNITTEST)])
@@ -250,7 +250,7 @@ class TestAutoVerify(Base):
         self.plan("B", [CLEAN, CLEAN])
         st = self.run_it()
         self.assertEqual((st["status"], st["round"]), ("done", 2))
-        out = (self.root / ".orchestrator" / "out" / "verify-r01.txt").read_text()
+        out = (self.root / "orchestrator" / "local" / "out" / "verify-r01.txt").read_text()
         self.assertIn("ran zero tests", out)
 
     def test_secrets_hidden_from_verify_and_agents(self):
@@ -312,12 +312,12 @@ class TestGuardrails(Base):
         self.assertIn("MODE=ro", calls[2])  # reviewing
 
     def test_reviewer_allowlist_includes_verify_and_is_in_prompt(self):
-        self.config({**json.loads((self.root / "orchestrator.json").read_text()),
+        self.config({**json.loads((self.root / "orchestrator" / "config.json").read_text()),
                      "verify_cmd": "python3 -m unittest discover && echo ok", "fail_on_zero_tests": False})
         self.plan("A", [OK_BUILD])
         self.plan("B", [CLEAN])
         self.run_it()
-        log = next((self.root / ".orchestrator" / "logs").glob("r01-review-B-*.log")).read_text()
+        log = next((self.root / "orchestrator" / "local" / "logs").glob("r01-review-B-*.log")).read_text()
         self.assertIn("TERMINAL: you may run ONLY", log)
         self.assertIn("`python3 -m unittest discover`", log)
         self.assertIn("`git diff`", log)
@@ -325,7 +325,7 @@ class TestGuardrails(Base):
         self.assertIn("command(python3 -m unittest discover && echo ok)", settings["permissions"]["allow"])
 
     def test_reviewer_without_terminal_is_told_so(self):
-        self.config({**json.loads((self.root / "orchestrator.json").read_text()),
+        self.config({**json.loads((self.root / "orchestrator" / "config.json").read_text()),
                      "roles": {"builder": "B", "reviewer": "A"}})
         self.plan("B", [OK_BUILD])
         self.plan("A", [CLEAN])
@@ -373,7 +373,7 @@ class TestGuardrails(Base):
         self.assertIn("APPROVAL Q1: brew install jq [[token]]", out)   # token redacted in outbox
         self.assertNotIn("t-0000000001", out)
         self.assertNotIn("t-0000000001", json.dumps(st))                 # only the hash is stored
-        self.assertIn("## Q1 [open]", (self.root / "QUESTIONS.md").read_text())
+        self.assertIn("## Q1 [open]", (self.root / "orchestrator" / "QUESTIONS.md").read_text())
 
         subj = "Re: [orchestrator:proj] APPROVAL Q1: brew install jq [t-0000000001]"
         self.inbox = [
@@ -385,7 +385,7 @@ class TestGuardrails(Base):
         st = self.run_it()
         self.assertEqual(st["status"], "done")
         self.assertIn("ANSWER: APPROVED (but pin the version)", self.prompts("A"))
-        self.assertIn("## Q1 [applied]", (self.root / "QUESTIONS.md").read_text())
+        self.assertIn("## Q1 [applied]", (self.root / "orchestrator" / "QUESTIONS.md").read_text())
         self.assertIn("unexpected sender 'attacker@evil.com'", json.dumps(st["history"]))
         self.assertIn("got your answer to Q1", self.outbox())
 
@@ -400,7 +400,7 @@ class TestGuardrails(Base):
         self.assertEqual(st["status"], "done")
 
     def test_waits_for_email_answer_after_converging(self):
-        cfg = json.loads((self.root / "orchestrator.json").read_text())
+        cfg = json.loads((self.root / "orchestrator" / "config.json").read_text())
         cfg.update({"wait_for_answers_hours": 0.01, "answer_poll_minutes": 0.01})
         cfg["notify"]["mail_poll_minutes"] = 0
         self.config(cfg)
@@ -417,7 +417,7 @@ class TestGuardrails(Base):
         self.assertIn("ANSWER: Yes, capitalise.", self.prompts("A"))
 
     def test_waiting_gives_up_after_deadline(self):
-        cfg = json.loads((self.root / "orchestrator.json").read_text())
+        cfg = json.loads((self.root / "orchestrator" / "config.json").read_text())
         cfg.update({"wait_for_answers_hours": 0.0005, "answer_poll_minutes": 0.01})
         self.config(cfg)
         self.plan("A", [{"report": {"summary": "s", "questions": ["Anyone there?"]}}])
@@ -427,7 +427,7 @@ class TestGuardrails(Base):
         self.assertIn("waiting up to", json.dumps(st["history"]))
 
     def test_email_answer_recorded_during_long_agent_call(self):
-        cfg = json.loads((self.root / "orchestrator.json").read_text())
+        cfg = json.loads((self.root / "orchestrator" / "config.json").read_text())
         cfg["agent_poll_seconds"] = 0.2
         cfg["notify"]["mail_poll_minutes"] = 0
         self.config(cfg)

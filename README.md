@@ -18,16 +18,18 @@ stop when: review finds nothing actionable AND verify passes      → done
            an agent fails repeatedly                              → failed
 ```
 
-Files in your project (the git repo's working folder, or a subfolder of it):
+Everything the orchestrator keeps in your project (the git repo's working folder, or a
+subfolder of it) lives in **one `orchestrator/` folder**, so it never mixes with the
+project's own files, such as an existing `SPECIFICATION.md`:
 
 | File | Owner | In git? | Purpose |
 |---|---|---|---|
-| `SPEC.md` | you | yes | goal, constraints, **verification criteria** |
-| `orchestrator.json` | you | yes | project settings shared with collaborators: `verify_cmd`, caps, roles |
-| `STATUS.md` | builder | yes | task board, assumptions, test results |
-| `QUESTIONS.md` | driver | yes | ambiguous items; you write answers under **Answer:** |
-| `.orchestrator/` | driver | no | `state.json` (resume point), `out/` (reports, verify output), `logs/` (every agent call), `outbox.log` (every notification) |
-| `.claude/settings.local.json` | driver | no | Claude deny rules (see Guardrails) |
+| `orchestrator/SPEC.md` | you | yes | goal, constraints, **verification criteria** |
+| `orchestrator/config.json` | you | yes | project settings shared with collaborators: `verify_cmd`, caps, roles |
+| `orchestrator/STATUS.md` | builder | yes | task board, assumptions, test results |
+| `orchestrator/QUESTIONS.md` | driver | yes | ambiguous items; you write answers under **Answer:** |
+| `orchestrator/local/` | driver | no | `state.json` (resume point), `out/` (reports, verify output), `logs/` (every agent call), `outbox.log` (every notification) |
+| `.claude/settings.local.json` | driver | no | Claude deny rules (see Guardrails); Claude Code only reads them here |
 
 The two local-only entries are listed in the clone's `.git/info/exclude`, so they never reach
 the shared repo, and the project's own `.gitignore` is left alone.
@@ -45,11 +47,11 @@ whole history, and you can roll back any step.
 ```bash
 python3 orchestrate.py init ~/dev/myproject     # scaffolds files; git init only if not already a repo
 python3 orchestrate.py init ~/dev/other --builder agy --reviewer claude   # pick roles per project
-# edit SPEC.md (and orchestrator.json for project settings), then commit them
+# edit orchestrator/SPEC.md (and orchestrator/config.json for project settings), then commit them
 ```
 
 `run` refuses to **start** a new run while the repo has uncommitted changes (commit or stash
-them, `SPEC.md` included), so the orchestrator's commits contain only its own work. Resuming
+them, `orchestrator/SPEC.md` included), so the orchestrator's commits contain only its own work. Resuming
 an interrupted run skips this check, because the interrupted step may have left work in progress.
 
 **Email** (Gmail): create an app password (Google account → Security → App passwords), then:
@@ -64,7 +66,7 @@ python3 orchestrate.py notify-test ~/dev/myproject
 ### Personal config
 
 Settings are layered: **built-in defaults < `~/.config/dev-orchestrator/config.json` (yours,
-for every project) < the project's `orchestrator.json`**. Nested settings merge key by key;
+for every project) < the project's `orchestrator/config.json`**. Nested settings merge key by key;
 lists are replaced as a whole. Put your email settings in the personal file once:
 
 ```json
@@ -78,7 +80,7 @@ lists are replaced as a whole. Put your email settings in the personal file once
 
 For phone push notifications, also set `notify.ntfy_topic` to an unguessable string and
 subscribe to it in the ntfy app. Both can be on. Keep personal settings out of a project's
-`orchestrator.json`, because that file is committed and shared.
+`orchestrator/config.json`, because that file is committed and shared.
 
 ## Running
 
@@ -87,13 +89,13 @@ subscribe to it in the ntfy app. Both can be on. Keep personal settings out of a
 tmux new -s orch 'caffeinate -i python3 ~/dev/dev-orchestrator/orchestrate.py run ~/dev/myproject'
 
 python3 orchestrate.py status ~/dev/myproject   # anytime
-tail -f "$(ls -t ~/dev/myproject/.orchestrator/logs/*.log | head -1)"   # live output of the current agent call
+tail -f "$(ls -t ~/dev/myproject/orchestrator/local/logs/*.log | head -1)"   # live output of the current agent call
 ```
 
 It is resumable: Ctrl-C, a crash or a reboot leaves `state.json` at the current phase, and
 `run` picks up from there. `run --reset` starts over.
 
-**Answering questions:** edit `QUESTIONS.md` while it runs, or after it finishes. With
+**Answering questions:** edit `orchestrator/QUESTIONS.md` while it runs, or after it finishes. With
 `wait_for_answers_hours` (default 24) it keeps polling after it finishes. Otherwise just
 rerun `run`, which notices answered questions and does a fix pass + review.
 
@@ -106,10 +108,10 @@ rerun `run`, which notices answered questions and does a fix pass + review.
    and make sure the existing test suite passes. Otherwise the loop spends rounds fixing
    failures that were already there.
 3. **`init` the project folder**, the repo root or a subfolder of it: `python3
-   ~/dev/dev-orchestrator/orchestrate.py init .`. It keeps any existing file of the same name.
-   If the project already has a `SPEC.md` that describes the product, rename it first,
-   or the agents treat the whole product as the task.
-4. **Write `SPEC.md` as a change request, not a product description:**
+   ~/dev/dev-orchestrator/orchestrate.py init .`. It keeps any of its files that already exist.
+   Everything goes in an `orchestrator/` folder, so it can't collide with the project's own
+   files, e.g. an existing `SPEC.md` or `SPECIFICATION.md`.
+4. **Write `orchestrator/SPEC.md` as a change request, not a product description:**
    - *Context*: the docs to read first (README, existing specs, architecture notes). Point
      to them; don't copy them.
    - *Goal* and *Requirements*: what this version adds or changes, and why.
@@ -118,7 +120,7 @@ rerun `run`, which notices answered questions and does a fix pass + review.
    - *Verification*: "the existing suite still passes" plus the new tests you expect. Golden
      examples (inputs with expected outputs) work well.
    - *Out of scope*.
-5. **Project settings** in `orchestrator.json`:
+5. **Project settings** in `orchestrator/config.json`:
    - set `verify_cmd` to the project's real test command (e.g. `npm test -- --run`) instead
      of `auto`;
    - if the tests need a service (a database container, say), start it before the run;
@@ -128,10 +130,10 @@ rerun `run`, which notices answered questions and does a fix pass + review.
 6. **Secrets in the project** (e.g. a `.env` with real keys): the agents can read them, and so
    can the services that run them. Add `"Read(./.env)"` to `deny_rules` (Claude only; agy has
    no deny rules), and where possible keep only development values there.
-7. **Commit `SPEC.md` and `orchestrator.json`, then run** (see Running). Pick a small,
+7. **Commit `orchestrator/SPEC.md` and `orchestrator/config.json`, then run** (see Running). Pick a small,
    well-defined change for the first try.
 
-When you merge, `SPEC.md`, `STATUS.md` and `QUESTIONS.md` are a record of what was asked and
+When you merge, `orchestrator/SPEC.md`, `orchestrator/STATUS.md` and `orchestrator/QUESTIONS.md` are a record of what was asked and
 decided. Keep them, or delete them before merging.
 
 ## The verify command
@@ -140,7 +142,7 @@ decided. Keep them, or delete them before merging.
 so it's the one check the agents can't argue with.
 
 - `"auto"` (the default): the builder sets up the tests and proposes the command in its round-1
-  report. The reviewer checks that it really exercises SPEC.md's verification criteria, then it is
+  report. The reviewer checks that it really exercises orchestrator/SPEC.md's verification criteria, then it is
   **frozen** and emailed to you. If the reviewer rejects it, that becomes a normal finding and the
   builder must fix it. The run can't finish as "done" until a command has been accepted.
 - an explicit command, e.g. `"pytest -q && ruff check ."`: used as is, and the builder is told to
@@ -165,7 +167,7 @@ Auth failures (401, expired OAuth token, "please login") email you and retry eve
 because headless `claude -p` doesn't refresh an expired token.
 
 Detection is pattern-based. If an agent's limit message isn't caught, the call is logged as a
-failure. Check `.orchestrator/logs/` for the real text and add a pattern to `limit_patterns`.
+failure. Check `orchestrator/local/logs/` for the real text and add a pattern to `limit_patterns`.
 
 ## Notifications you get
 
@@ -188,7 +190,7 @@ failure. Check `.orchestrator/logs/` for the real text and add a pattern to `lim
 | `agent_poll_seconds` | 30 | during an agent call, how often email replies and digests are checked |
 | `max_agent_failures` | 2 | consecutive non-limit failures before giving up a phase |
 | `fallback_on_limit` | true | borrow the other agent when one is limited |
-| `wait_for_answers_hours` | 24 | keep polling `QUESTIONS.md` and email after finishing |
+| `wait_for_answers_hours` | 24 | keep polling `orchestrator/QUESTIONS.md` and email after finishing |
 | `directive` | your sentence | included in every prompt |
 | `readonly_reviewer` | true | reviewer uses the agent's `review_cmd` |
 | `review_allow_commands` | git diff/log/show/status, ls, cat, grep, … | read-only commands agy's reviewer may run |
@@ -209,7 +211,7 @@ Every question and approval request arrives as its own email, with a reply token
 **Just reply**: the text above the quoted original becomes the answer. For approvals, start the
 reply with APPROVE or DENY (you can add a note after it). Anything else counts as not approved.
 You get a short "got your answer" confirmation, and the answer is applied on the next fix pass.
-You can still answer in `QUESTIONS.md` instead.
+You can still answer in `orchestrator/QUESTIONS.md` instead.
 
 The driver polls the mailbox over IMAP, using the same Gmail app password, every
 `mail_poll_minutes` (default 5) while it runs or waits. A reply is accepted only if:

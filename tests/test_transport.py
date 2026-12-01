@@ -153,7 +153,7 @@ class TestSMTP(Patched):
         o.notify_questions(p, added)
         self.assertIn("[t-0000000001]", FakeSMTP.sent[0]["Subject"])
         self.assertNotIn("t-0000000001", self.outbox())
-        self.assertNotIn("t-0000000001", (self.root / ".orchestrator" / "state.json").read_text())
+        self.assertNotIn("t-0000000001", (self.root / "orchestrator" / "local" / "state.json").read_text())
 
     def test_missing_password_skips_email_but_keeps_outbox(self):
         os.environ.pop("ORCH_TEST_PW")
@@ -188,7 +188,7 @@ class TestNtfy(Patched):
             calls.append(req)
             return Resp()
         o.urllib.request.urlopen = fake_urlopen
-        cfg = json.loads((self.root / "orchestrator.json").read_text())
+        cfg = json.loads((self.root / "orchestrator" / "config.json").read_text())
         cfg["notify"]["ntfy_topic"] = "secret-topic"
         self.config(cfg)
         o.notify(self.proj(), "ping", "body")
@@ -273,7 +273,7 @@ class TestIMAP(Patched):
         self.assertEqual(o.load_questions(p)[0]["status"], "open")
 
     def test_poll_interval_respected(self):
-        cfg = json.loads((self.root / "orchestrator.json").read_text())
+        cfg = json.loads((self.root / "orchestrator" / "config.json").read_text())
         cfg["notify"]["mail_poll_minutes"] = 60
         self.config(cfg)
         p = self.proj()
@@ -290,7 +290,7 @@ class TestTimeouts(Base):
         self.plan("B", [CLEAN])
         st = self.run_it()
         self.assertEqual(st["status"], "done")
-        logs = "".join(f.read_text() for f in (self.root / ".orchestrator" / "logs").glob("r01-implement-*"))
+        logs = "".join(f.read_text() for f in (self.root / "orchestrator" / "local" / "logs").glob("r01-implement-*"))
         self.assertIn("TIMEOUT", logs)
 
     def test_log_is_written_while_agent_runs(self):
@@ -302,7 +302,7 @@ class TestTimeouts(Base):
 
         def peek():
             _t.sleep(1)
-            logs = list((self.root / ".orchestrator" / "logs").glob("r01-implement-*"))
+            logs = list((self.root / "orchestrator" / "local" / "logs").glob("r01-implement-*"))
             seen["text"] = logs[0].read_text() if logs else ""
         t = threading.Thread(target=peek)
         t.start()
@@ -333,7 +333,7 @@ class TestTimeouts(Base):
         st = self.run_it()
         self.assertFalse(st["verify_passed"])
         self.assertEqual(st["status"], "capped")
-        self.assertIn("verify TIMEOUT", (self.root / ".orchestrator" / "out" / "verify-r01.txt").read_text())
+        self.assertIn("verify TIMEOUT", (self.root / "orchestrator" / "local" / "out" / "verify-r01.txt").read_text())
 
     def test_missing_agent_binary(self):
         self.config({"agents": {"A": {"cmd": ["/nonexistent/agent", "{prompt}"]},
@@ -341,7 +341,7 @@ class TestTimeouts(Base):
                      "roles": {"builder": "A", "reviewer": "B"}})
         st = self.run_it()
         self.assertEqual(st["status"], "failed")
-        logs = "".join(f.read_text() for f in (self.root / ".orchestrator" / "logs").glob("*.log"))
+        logs = "".join(f.read_text() for f in (self.root / "orchestrator" / "local" / "logs").glob("*.log"))
         self.assertIn("command not found", logs)
 
 
@@ -358,11 +358,11 @@ class TestCommands(Base):
         self.assertIn("digest: done", self.outbox())
 
     def test_init_is_idempotent_and_keeps_edits(self):
-        (self.root / "SPEC.md").write_text("mine")
+        (self.root / "orchestrator" / "SPEC.md").write_text("mine")
         o.cmd_init(type("A", (), {"project": str(self.root), "builder": None, "reviewer": None}))
-        self.assertEqual((self.root / "SPEC.md").read_text(), "mine")
+        self.assertEqual((self.root / "orchestrator" / "SPEC.md").read_text(), "mine")
         exclude = (self.root / ".git" / "info" / "exclude").read_text()
-        self.assertEqual(exclude.count("/.orchestrator/"), 1)
+        self.assertEqual(exclude.count("/orchestrator/local/"), 1)
         self.assertEqual(exclude.count("/.claude/settings.local.json"), 1)
         self.assertFalse((self.root / ".gitignore").exists())  # the project's .gitignore is untouched
 
@@ -373,12 +373,12 @@ class TestCommands(Base):
             o.cmd_run(type("A", (), {"project": str(self.root), "reset": False}))
         self.assertIn("uncommitted changes", str(cm.exception))
         self.assertIn("notes.txt", str(cm.exception))
-        self.assertFalse((self.root / ".orchestrator" / "state.json").exists())
+        self.assertFalse((self.root / "orchestrator" / "local" / "state.json").exists())
 
     def test_local_files_never_count_as_uncommitted(self):
         self.plan("A", [OK_BUILD])
         self.plan("B", [CLEAN])
-        st = self.run_it()  # writes .orchestrator/ and .claude/settings.local.json
+        st = self.run_it()  # writes orchestrator/local/ and .claude/settings.local.json
         self.assertEqual(st["status"], "done")
         self.assertEqual(o.uncommitted_changes(self.root), [])
 
@@ -397,7 +397,8 @@ class TestCommands(Base):
         import shutil, tempfile
         d = Path(tempfile.mkdtemp())
         try:
-            (d / "SPEC.md").write_text("x")
+            (d / "orchestrator").mkdir()
+            (d / "orchestrator" / "SPEC.md").write_text("x")
             with self.assertRaises(SystemExit) as cm:
                 o.cmd_run(type("A", (), {"project": str(d), "reset": False}))
             self.assertIn("not a git repository", str(cm.exception))
@@ -413,16 +414,43 @@ class TestCommands(Base):
             o.cmd_init(type("A", (), {"project": str(sub), "builder": None, "reviewer": None}))
             self.assertFalse((sub / ".git").exists())  # used the existing repo, no nested one
             exclude = (repo / ".git" / "info" / "exclude").read_text()
-            self.assertIn("/platform/.orchestrator/", exclude)
+            self.assertIn("/platform/orchestrator/local/", exclude)
         finally:
             shutil.rmtree(repo)
+
+    def test_init_creates_one_folder_only(self):
+        import shutil, tempfile
+        d = Path(tempfile.mkdtemp())
+        try:
+            subprocess.run(["git", "init", "-q"], cwd=d, check=True)
+            (d / "SPECIFICATION.md").write_text("the project's own spec")
+            o.cmd_init(type("A", (), {"project": str(d), "builder": None, "reviewer": None}))
+            self.assertEqual(sorted(x.name for x in d.iterdir() if x.name != ".git"),
+                             ["SPECIFICATION.md", "orchestrator"])
+            self.assertEqual(sorted(x.name for x in (d / "orchestrator").iterdir()),
+                             ["QUESTIONS.md", "SPEC.md", "STATUS.md", "config.json"])
+        finally:
+            shutil.rmtree(d)
+
+    def test_old_layout_gets_a_helpful_message(self):
+        import shutil, tempfile
+        d = Path(tempfile.mkdtemp())
+        try:
+            subprocess.run(["git", "init", "-q"], cwd=d, check=True)
+            (d / "SPEC.md").write_text("x")
+            (d / "orchestrator.json").write_text("{}")
+            with self.assertRaises(SystemExit) as cm:
+                o.cmd_run(type("A", (), {"project": str(d), "reset": False}))
+            self.assertIn("old layout", str(cm.exception))
+        finally:
+            shutil.rmtree(d)
 
     def test_personal_config_layering(self):
         import tempfile
         user = Path(tempfile.mkdtemp()) / "config.json"
         user.write_text(json.dumps({"notify": {"email_to": "me@example.com", "smtp_user": "bot@example.com"},
                                     "max_rounds": 3, "digest_hours": 5}))
-        (self.root / "orchestrator.json").write_text(json.dumps({"max_rounds": 9}))
+        (self.root / "orchestrator" / "config.json").write_text(json.dumps({"max_rounds": 9}))
         old = os.environ["ORCH_USER_CONFIG"]
         os.environ["ORCH_USER_CONFIG"] = str(user)
         try:
@@ -435,7 +463,7 @@ class TestCommands(Base):
         self.assertEqual(cfg["max_rounds"], 9)                           # project wins
 
     def test_second_runner_is_refused(self):
-        sd = self.root / ".orchestrator"
+        sd = self.root / "orchestrator" / "local"
         sd.mkdir(exist_ok=True)
         (sd / "run.pid").write_text(str(os.getpid()))  # a live process "holds" the lock
         with self.assertRaises(SystemExit):

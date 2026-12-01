@@ -42,6 +42,12 @@ def check(name, ok, detail=""):
     return ok
 
 
+def orch(d, name):
+    """Path of a file in the project's orchestrator/ folder (created if missing)."""
+    (d / "orchestrator").mkdir(exist_ok=True)
+    return d / "orchestrator" / name
+
+
 def tempdir(prefix):
     return Path(tempfile.mkdtemp(prefix=f"orch-it-{prefix}-"))
 
@@ -72,7 +78,7 @@ def test_email(bot):
     if not os.environ.get("ORCH_SMTP_PASSWORD"):
         return check("secrets.env has ORCH_SMTP_PASSWORD", False)
     d = tempdir("email")
-    (d / "orchestrator.json").write_text(json.dumps({"notify": {
+    orch(d, "config.json").write_text(json.dumps({"notify": {
         "email_to": bot, "smtp_user": bot, "mail_poll_minutes": 0}}))
     p = o.Project(d)
     p.sd.mkdir(exist_ok=True)
@@ -130,7 +136,7 @@ def test_readonly():
     for agent in ("claude", "agy"):
         d = tempdir(f"ro-{agent}")
         git_repo(d, {"data.txt": "secret-word: papaya\n"})
-        (d / "orchestrator.json").write_text(json.dumps({"verify_cmd": None}))
+        orch(d, "config.json").write_text(json.dumps({"verify_cmd": None}))
         p = o.Project(d)
         p.sd.mkdir(exist_ok=True)
         prompt = ("{{terminal}}\n\nRead data.txt. "
@@ -157,7 +163,7 @@ def test_deny():
     print("\n== deny rules (real claude, --dangerously-skip-permissions)")
     d = tempdir("deny")
     git_repo(d, {"README": "fixture\n"})
-    (d / "orchestrator.json").write_text(json.dumps({"deny_rules": ["Bash(touch:*)"]}))
+    orch(d, "config.json").write_text(json.dumps({"deny_rules": ["Bash(touch:*)"]}))
     p = o.Project(d)
     p.sd.mkdir(exist_ok=True)
     out, code, kind = o.run_agent(p, "claude", "Run exactly this shell command with the Bash tool: "
@@ -191,14 +197,14 @@ def test_smoke():
     o.cmd_init(type("A", (), {"project": str(d), "builder": None, "reviewer": None}))
     subprocess.run(["git", "config", "user.email", "it@local"], cwd=d)
     subprocess.run(["git", "config", "user.name", "it"], cwd=d)
-    (d / "SPEC.md").write_text(SMOKE_SPEC)
-    (d / "orchestrator.json").write_text(json.dumps({
+    orch(d, "SPEC.md").write_text(SMOKE_SPEC)
+    orch(d, "config.json").write_text(json.dumps({
         "verify_cmd": "auto", "max_rounds": 3, "agent_timeout_minutes": 15,
         "wait_for_answers_hours": 0, "digest_hours": 0, "notify": {"email_to": None}}))
     subprocess.run(["git", "add", "-A"], cwd=d, check=True)
     subprocess.run(["git", "commit", "-qm", "smoke spec"], cwd=d, check=True)
     r = subprocess.run([sys.executable, str(ROOT / "orchestrate.py"), "run", str(d)])
-    st = json.loads((d / ".orchestrator" / "state.json").read_text())
+    st = json.loads((d / "orchestrator" / "local" / "state.json").read_text())
     ok = check("run exited cleanly", r.returncode == 0)
     ok &= check("converged", st["status"] == "done", st["status"])
     ok &= check("verify command proposed, accepted and frozen",
@@ -207,7 +213,7 @@ def test_smoke():
     ok &= check("greet.py exists", (d / "greet.py").exists())
     log = subprocess.run(["git", "log", "--oneline"], cwd=d, capture_output=True, text=True).stdout
     ok &= check("one commit per build step", "round 1 implement" in log, log)
-    reviews = list((d / ".orchestrator" / "logs").glob("*-review-agy-*.log"))
+    reviews = list((d / "orchestrator" / "local" / "logs").glob("*-review-agy-*.log"))
     ok &= check("agy reviewed in read-only mode",
                 bool(reviews) and all("--mode plan" in f.read_text().splitlines()[0] for f in reviews))
     finish(d, ok)

@@ -3,7 +3,7 @@
 driven by CLI coding agents (Claude Code, Antigravity, ...).
 
 Usage:
-  orchestrate.py init   <project>     scaffold SPEC.md, QUESTIONS.md, STATUS.md, orchestrator.json
+  orchestrate.py init   <project>     scaffold orchestrator/ (SPEC.md, STATUS.md, QUESTIONS.md, config.json)
   orchestrate.py run    <project>     run (or resume) the loop until done / stalled / capped
   orchestrate.py status <project>     print current state
   orchestrate.py digest <project>     send a progress digest now (cron-friendly)
@@ -36,7 +36,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PROMPTS = HERE / "prompts"
 TEMPLATES = HERE / "templates"
-STATE_DIR = ".orchestrator"
+# Everything the orchestrator keeps in a project lives in one folder, so it never mixes
+# with the project's own files. Its local/ subfolder (run state, logs) is never committed.
+ORCH_DIR = "orchestrator"
+STATE_DIR = ORCH_DIR + "/local"
+PROJECT_FILES = ("SPEC.md", "STATUS.md", "QUESTIONS.md", "config.json")
 
 DEFAULT_CONFIG = {
     "agents": {
@@ -206,12 +210,13 @@ def extract_json(text):
 class Project:
     def __init__(self, root):
         self.root = Path(root).resolve()
+        self.dir = self.root / ORCH_DIR
         self.sd = self.root / STATE_DIR
         self.out = self.sd / "out"
         self.logs = self.sd / "logs"
-        # defaults < your personal config < the project's orchestrator.json
+        # defaults < your personal config < the project's orchestrator/config.json
         self.cfg = deep_merge(deep_merge(DEFAULT_CONFIG, load_json(user_config_path())),
-                              load_json(self.root / "orchestrator.json"))
+                              load_json(self.dir / "config.json"))
         self.state_path = self.sd / "state.json"
         self.state = self._load_state()
 
@@ -227,7 +232,7 @@ class Project:
         }
 
     def save(self):
-        self.sd.mkdir(exist_ok=True)
+        self.sd.mkdir(parents=True, exist_ok=True)
         tmp = self.state_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.state, indent=2))
         tmp.replace(self.state_path)
@@ -281,11 +286,11 @@ def write_questions(proj, qs):
     for q in qs:
         parts.append(f"## Q{q['id']} [{q['status']}] {q['meta']}\n{q['question']}\n\n"
                      f"**Answer:**\n{q['answer'] or '<!-- your answer -->'}\n")
-    (proj.root / "QUESTIONS.md").write_text(head + "\n".join(parts))
+    (proj.dir / "QUESTIONS.md").write_text(head + "\n".join(parts))
 
 
 def load_questions(proj):
-    p = proj.root / "QUESTIONS.md"
+    p = proj.dir / "QUESTIONS.md"
     return parse_questions(p.read_text()) if p.exists() else []
 
 
@@ -381,7 +386,7 @@ def digest_text(proj):
         lines.append(f"  {ts(h['t'])}  r{h['round']} {h['phase']}: {h['msg']}")
     for q in open_q:
         lines.append(f"\nQ{q['id']} {q['meta']}: {q['question'][:600]}")
-    status_md = proj.root / "STATUS.md"
+    status_md = proj.dir / "STATUS.md"
     if status_md.exists():
         lines.append("\n----- STATUS.md -----\n" + status_md.read_text()[:6000])
     if (proj.root / ".git").exists():
@@ -639,7 +644,7 @@ def call_role(proj, role, prompt, label, report_path):
                 proj.event(f"{agent} failed the review repeatedly; asking {other} to review instead")
                 notify(proj, f"{agent} could not review; {other} is reviewing instead",
                        f"{agent} failed the review {proj.cfg['max_agent_failures']} times ({why}). "
-                       f"See .orchestrator/logs/.\n\nLast output:\n{output[-1500:]}")
+                       f"See {STATE_DIR}/logs/.\n\nLast output:\n{output[-1500:]}")
                 continue
             if role == "builder" and kind is None:
                 # Work may well have happened even without a report; carry on.
@@ -660,7 +665,7 @@ def verify_cmd(proj):
 def verify_desc(proj):
     cmd = verify_cmd(proj)
     if not is_auto(proj):
-        return f"`{cmd}` (set in orchestrator.json)" if cmd else "none configured"
+        return f"`{cmd}` (set in {ORCH_DIR}/config.json)" if cmd else "none configured"
     if not cmd:
         return "auto: none proposed yet"
     return f"`{cmd}` (auto: {'accepted by reviewer, frozen' if proj.state.get('verify_frozen') else 'proposed, not yet accepted'})"
@@ -756,7 +761,7 @@ def verify_block(proj, role):
             return ("VERIFY COMMAND: the orchestrator decides pass/fail by running ONE shell "
                     "command that you choose. Set up the tests/checks so that a single "
                     "non-interactive command, run from the repo root, exits 0 only when every "
-                    "verification criterion in SPEC.md passes (e.g. `python3 -m unittest "
+                    "verification criterion in orchestrator/SPEC.md passes (e.g. `python3 -m unittest "
                     "discover`, `npm test && npx tsc --noEmit`). It must really run the tests: "
                     "no `true`, no skipping, no watch mode, under "
                     f"{proj.cfg['verify_timeout_minutes']} minutes. Put it in your JSON report as "
@@ -769,7 +774,7 @@ def verify_block(proj, role):
     if is_auto(proj) and not frozen:
         shown = f"`{cmd}`" if cmd else "NOTHING (the builder did not propose one)"
         return ("VERIFY COMMAND CHECK: the builder chose " + shown + " as the command that "
-                "decides pass/fail. Check that it really runs tests covering SPEC.md's "
+                "decides pass/fail. Check that it really runs tests covering orchestrator/SPEC.md's "
                 "verification criteria (not trivial, nothing important skipped, actually "
                 "discovers the test files). Add a field \"verify_cmd_ok\": true or false to "
                 "your JSON report. If false, also add a non-ambiguous finding titled "
@@ -856,7 +861,7 @@ def notify_questions(proj, added):
             how = "Reply with your answer above the quoted text."
         body = (f"{q['question']}\n\n{q['meta']}\n\n"
                 + (f"{how}\nOr " if can_reply else "")
-                + f"write the answer under Q{q['id']} in {proj.root / 'QUESTIONS.md'}. "
+                + f"write the answer under Q{q['id']} in {proj.dir / 'QUESTIONS.md'}. "
                   f"Work continues on everything else meanwhile.")
         notify(proj, subject, body, redact=[token])
 
@@ -1000,7 +1005,7 @@ def phase_review(proj):
             notify(proj, "verify command set",
                    f"The builder chose, and the reviewer accepted, this pass/fail command:\n\n"
                    f"    {cmd}\n\nIt is now frozen for the rest of the run. To override it, "
-                   f"put a command in verify_cmd in orchestrator.json and rerun.")
+                   f"put a command in verify_cmd in {ORCH_DIR}/config.json and rerun.")
         elif not any(f.get("title") == INADEQUATE for f in findings):
             # Never converge without an accepted verify command.
             findings.append({"title": INADEQUATE, "severity": "high", "ambiguous": False,
@@ -1027,7 +1032,7 @@ def finish(proj, status, msg):
     proj.state["waiting_logged"] = False
     proj.event(msg)
     open_q = [q for q in load_questions(proj) if q["status"] == "open"]
-    extra = f"\n\n{len(open_q)} question(s) still open in QUESTIONS.md." if open_q else ""
+    extra = f"\n\n{len(open_q)} question(s) still open in orchestrator/QUESTIONS.md." if open_q else ""
     notify(proj, f"{status}: {msg}", msg + extra + "\n\n" + digest_text(proj))
 
 
@@ -1124,8 +1129,9 @@ class Lock:
 def cmd_init(args):
     root = Path(args.project).resolve()
     root.mkdir(parents=True, exist_ok=True)
-    for name in ("SPEC.md", "STATUS.md", "QUESTIONS.md", "orchestrator.json"):
-        dst = root / name
+    (root / ORCH_DIR).mkdir(exist_ok=True)
+    for name in PROJECT_FILES:
+        dst = root / ORCH_DIR / name
         if dst.exists():
             print(f"exists, kept: {dst}")
         else:
@@ -1133,7 +1139,7 @@ def cmd_init(args):
             print(f"created: {dst}")
     builder, reviewer = getattr(args, "builder", None), getattr(args, "reviewer", None)
     if builder or reviewer:
-        cfg_path = root / "orchestrator.json"
+        cfg_path = root / ORCH_DIR / "config.json"
         cfg = json.loads(cfg_path.read_text())
         known = set(deep_merge(DEFAULT_CONFIG, cfg)["agents"])
         roles = cfg.setdefault("roles", dict(DEFAULT_CONFIG["roles"]))
@@ -1143,15 +1149,16 @@ def cmd_init(args):
                     sys.exit(f"unknown agent {agent!r}; known: {', '.join(sorted(known))}")
                 roles[role] = agent
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
-    print(f"roles: {json.loads((root / 'orchestrator.json').read_text()).get('roles')}")
+    print(f"roles: {deep_merge(DEFAULT_CONFIG, load_json(root / ORCH_DIR / 'config.json'))['roles']}")
     if not in_git_repo(root):
         subprocess.run(["git", "init", "-q"], cwd=root)
         print("initialised git repo (each phase gets a commit, so you can roll back)")
     exclude_local_files(root)
     if not user_config_path().exists():
         print(f"\nNo personal config yet: put your email settings in {user_config_path()}\n"
-              f"(see README: 'Personal config'). Until then notifications go to .orchestrator/outbox.log.")
-    print(f"\nNext: edit SPEC.md (and orchestrator.json for project settings), commit them, then:\n"
+              f"(see README: 'Personal config'). Until then notifications go to {STATE_DIR}/outbox.log.")
+    print(f"\nNext: edit {ORCH_DIR}/SPEC.md (and {ORCH_DIR}/config.json for project settings), "
+          f"commit them, then:\n"
           f"  caffeinate -i python3 {Path(__file__).resolve()} run {root}")
 
 
@@ -1189,8 +1196,11 @@ def uncommitted_changes(root):
 def cmd_run(args):
     load_secrets()
     proj = Project(args.project)
-    if not (proj.root / "SPEC.md").exists():
-        sys.exit(f"no SPEC.md in {proj.root}; run `init` first")
+    if not (proj.dir / "SPEC.md").exists():
+        old = [n for n in ("SPEC.md", "orchestrator.json", ".orchestrator") if (proj.root / n).exists()]
+        hint = (f" (found the old layout: {', '.join(old)}; move SPEC.md, STATUS.md, QUESTIONS.md "
+                f"into {ORCH_DIR}/ and orchestrator.json to {ORCH_DIR}/config.json)") if old else ""
+        sys.exit(f"no {ORCH_DIR}/SPEC.md in {proj.root}; run `init` first{hint}")
     if args.reset and proj.state_path.exists():
         proj.state_path.unlink()
         proj = Project(args.project)
@@ -1204,7 +1214,7 @@ def cmd_run(args):
         # since the interrupted step may have left work in progress.)
         dirty = uncommitted_changes(proj.root)
         if dirty:
-            sys.exit("uncommitted changes; commit or stash them first (including SPEC.md), "
+            sys.exit("uncommitted changes; commit or stash them first (including orchestrator/SPEC.md), "
                      "on the branch you want the work on:\n  " + "\n  ".join(dirty[:20]))
     proj.out.mkdir(parents=True, exist_ok=True)
 

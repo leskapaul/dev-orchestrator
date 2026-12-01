@@ -27,7 +27,7 @@ if "sleep" in step:
     time.sleep(step["sleep"])
 say = step.get("say", "ok")
 if "report" in step:
-    m = re.search(r"report to `(\.orchestrator/out/[^`]+\.json)`", prompt)
+    m = re.search(r"report to `(orchestrator/local/out/[^`]+\.json)`", prompt)
     if m:
         Path(m.group(1)).write_text(json.dumps(step["report"]))
     else:  # read-only reviewer: report goes to stdout

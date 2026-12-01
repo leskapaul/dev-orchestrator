@@ -1,14 +1,4 @@
 {
-  "roles": {"builder": "claude", "reviewer": "agy"},
   "verify_cmd": "auto",
-  "max_rounds": 6,
-  "digest_hours": 12,
-  "notify": {
-    "email_to": "you@example.com",
-    "smtp_user": "you@example.com",
-    "smtp_host": "smtp.gmail.com",
-    "smtp_port": 465,
-    "smtp_password_env": "ORCH_SMTP_PASSWORD",
-    "ntfy_topic": null
-  }
+  "max_rounds": 6
 }

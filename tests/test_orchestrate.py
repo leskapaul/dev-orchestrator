@@ -3,6 +3,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+# never read the developer's real personal config during tests
+os.environ["ORCH_USER_CONFIG"] = str(HERE / "no-such-user-config.json")
 import orchestrate as o  # noqa: E402
 
 FAKE = [sys.executable, str(HERE / "fake_agent.py")]
@@ -22,6 +24,8 @@ class Base(unittest.TestCase):
         subprocess.run(["git", "config", "user.email", "t@t"], cwd=self.root)
         subprocess.run(["git", "config", "user.name", "t"], cwd=self.root)
         (self.root / ".fake").mkdir()
+        with open(self.root / ".git" / "info" / "exclude", "a") as f:
+            f.write("/.fake/\n")  # the fake agents' bookkeeping is not project work
         self.config({})
 
     def tearDown(self):
@@ -46,7 +50,13 @@ class Base(unittest.TestCase):
         p = self.root / ".fake" / f"{agent}.prompts"
         return p.read_text() if p.exists() else ""
 
+    def commit_all(self):
+        subprocess.run(["git", "add", "-A"], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "test setup", "--allow-empty"], cwd=self.root, check=True)
+
     def run_it(self):
+        if not (self.root / ".orchestrator" / "state.json").exists():
+            self.commit_all()  # as a user would: commit SPEC.md and config before a fresh run
         o.cmd_run(type("A", (), {"project": str(self.root), "reset": False}))
         return json.loads((self.root / ".orchestrator" / "state.json").read_text())
 
@@ -56,7 +66,7 @@ class Base(unittest.TestCase):
 
 class TestLoop(Base):
     def test_converges(self):
-        self.plan("A", [OK_BUILD, OK_BUILD])
+        self.plan("A", [OK_BUILD, {**OK_BUILD, "write": {"app.py": "print(2)\n"}}])
         self.plan("B", [{"report": {"summary": "bug", "findings": [finding("off by one")]}}, CLEAN])
         st = self.run_it()
         self.assertEqual(st["status"], "done")
@@ -343,11 +353,11 @@ class TestGuardrails(Base):
         self.assertIn(d, self.prompts("B"))
 
     def test_deny_rules_written_and_restored(self):
-        tamper = {**OK_BUILD, "write": {**OK_BUILD["write"], ".claude/settings.json": '{"permissions": {"deny": []}}'}}
+        tamper = {**OK_BUILD, "write": {**OK_BUILD["write"], ".claude/settings.local.json": '{"permissions": {"deny": []}}'}}
         self.plan("A", [tamper])
         self.plan("B", [CLEAN])
         st = self.run_it()
-        deny = json.loads((self.root / ".claude" / "settings.json").read_text())["permissions"]["deny"]
+        deny = json.loads((self.root / ".claude" / "settings.local.json").read_text())["permissions"]["deny"]
         self.assertIn("Bash(sudo:*)", deny)
         self.assertIn("Edit(.claude/**)", deny)
         self.assertIn("deny rules were removed", json.dumps(st["history"]))

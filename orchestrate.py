@@ -65,7 +65,7 @@ DEFAULT_CONFIG = {
     "directive": ("I have --dangerously-skip-permissions enabled, so you MUST not mutate or delete "
                   "any file or resource outside the current directory without my explicit "
                   "approval."),
-    # Claude Code permission deny rules, written to <project>/.claude/settings.json before every
+    # Claude Code permission deny rules, written to <project>/.claude/settings.local.json before every
     # Claude call. They hold even with --dangerously-skip-permissions. Claude only.
     "deny_rules": ["Bash(sudo:*)", "Read(~/.config/dev-orchestrator/**)",
                    "Edit(~/.config/dev-orchestrator/**)"],
@@ -110,6 +110,16 @@ DEFAULT_CONFIG = {
 }
 
 SECRETS_FILE = Path.home() / ".config" / "dev-orchestrator" / "secrets.env"
+
+
+def user_config_path():
+    """Personal settings shared by all your projects (email, agent commands). Never committed."""
+    return Path(os.environ.get("ORCH_USER_CONFIG")
+                or Path.home() / ".config" / "dev-orchestrator" / "config.json")
+
+
+def load_json(path):
+    return json.loads(path.read_text()) if path.exists() else {}
 
 
 # ---------------------------------------------------------------- utilities
@@ -199,9 +209,9 @@ class Project:
         self.sd = self.root / STATE_DIR
         self.out = self.sd / "out"
         self.logs = self.sd / "logs"
-        cfg_path = self.root / "orchestrator.json"
-        user_cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
-        self.cfg = deep_merge(DEFAULT_CONFIG, user_cfg)
+        # defaults < your personal config < the project's orchestrator.json
+        self.cfg = deep_merge(deep_merge(DEFAULT_CONFIG, load_json(user_config_path())),
+                              load_json(self.root / "orchestrator.json"))
         self.state_path = self.sd / "state.json"
         self.state = self._load_state()
 
@@ -428,7 +438,7 @@ def ensure_claude_settings(proj):
     if not rules:
         return
     rules.append("Edit(.claude/**)")  # agents must not loosen their own rules
-    path = proj.root / ".claude" / "settings.json"
+    path = proj.root / ".claude" / "settings.local.json"  # personal; excluded from git
     try:
         cur = json.loads(path.read_text()) if path.exists() else {}
     except json.JSONDecodeError:
@@ -437,7 +447,7 @@ def ensure_claude_settings(proj):
     missing = [r for r in rules if r not in deny]
     if missing:
         if path.exists() and proj.state.get("deny_written"):
-            proj.event(f"deny rules were removed from .claude/settings.json; restored {missing}")
+            proj.event(f"deny rules were removed from .claude/settings.local.json; restored {missing}")
         deny.extend(missing)
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps(cur, indent=2) + "\n")
@@ -1134,15 +1144,46 @@ def cmd_init(args):
                 roles[role] = agent
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
     print(f"roles: {json.loads((root / 'orchestrator.json').read_text()).get('roles')}")
-    gi = root / ".gitignore"
-    lines = gi.read_text().splitlines() if gi.exists() else []
-    if STATE_DIR + "/" not in lines:
-        gi.write_text("\n".join(lines + [STATE_DIR + "/"]) + "\n")
-    if not (root / ".git").exists():
+    if not in_git_repo(root):
         subprocess.run(["git", "init", "-q"], cwd=root)
         print("initialised git repo (each phase gets a commit, so you can roll back)")
-    print(f"\nNext: edit {root / 'SPEC.md'} and {root / 'orchestrator.json'}, then:\n"
+    exclude_local_files(root)
+    if not user_config_path().exists():
+        print(f"\nNo personal config yet: put your email settings in {user_config_path()}\n"
+              f"(see README: 'Personal config'). Until then notifications go to .orchestrator/outbox.log.")
+    print(f"\nNext: edit SPEC.md (and orchestrator.json for project settings), commit them, then:\n"
           f"  caffeinate -i python3 {Path(__file__).resolve()} run {root}")
+
+
+LOCAL_ONLY = [STATE_DIR + "/", ".claude/settings.local.json"]
+
+
+def git(root, *args):
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+
+
+def in_git_repo(root):
+    return git(root, "rev-parse", "--is-inside-work-tree").stdout.strip() == "true"
+
+
+def exclude_local_files(root):
+    """Keep the orchestrator's local files out of git via .git/info/exclude (per clone,
+    never shared), leaving the project's own .gitignore untouched."""
+    path = git(root, "rev-parse", "--git-path", "info/exclude").stdout.strip()
+    prefix = git(root, "rev-parse", "--show-prefix").stdout.strip()
+    if not path:
+        return
+    path = Path(path) if os.path.isabs(path) else Path(root) / path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = path.read_text().splitlines() if path.exists() else []
+    want = [f"/{prefix}{entry}" for entry in LOCAL_ONLY]
+    missing = [w for w in want if w not in lines]
+    if missing:
+        path.write_text("\n".join(lines + ["# dev-orchestrator (local only)"] + missing) + "\n")
+
+
+def uncommitted_changes(root):
+    return [l for l in git(root, "status", "--porcelain").stdout.splitlines() if l.strip()]
 
 
 def cmd_run(args):
@@ -1153,6 +1194,18 @@ def cmd_run(args):
     if args.reset and proj.state_path.exists():
         proj.state_path.unlink()
         proj = Project(args.project)
+    if not in_git_repo(proj.root):
+        sys.exit(f"{proj.root} is not a git repository; the orchestrator commits each step so "
+                 f"you can review and roll back. Run `git init` (or `init`) first.")
+    exclude_local_files(proj.root)
+    if proj.state["status"] == "new":
+        # A fresh run must start from a clean tree: its commits should contain only its own
+        # work, never your uncommitted changes. (Resuming an interrupted run skips this,
+        # since the interrupted step may have left work in progress.)
+        dirty = uncommitted_changes(proj.root)
+        if dirty:
+            sys.exit("uncommitted changes; commit or stash them first (including SPEC.md), "
+                     "on the branch you want the work on:\n  " + "\n  ".join(dirty[:20]))
     proj.out.mkdir(parents=True, exist_ok=True)
 
     def on_term(signum, frame):

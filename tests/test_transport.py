@@ -6,6 +6,7 @@ import email.policy
 import io
 import json
 import os
+import subprocess
 import sys
 import unittest
 from contextlib import redirect_stdout
@@ -360,7 +361,78 @@ class TestCommands(Base):
         (self.root / "SPEC.md").write_text("mine")
         o.cmd_init(type("A", (), {"project": str(self.root), "builder": None, "reviewer": None}))
         self.assertEqual((self.root / "SPEC.md").read_text(), "mine")
-        self.assertEqual((self.root / ".gitignore").read_text().count(".orchestrator/"), 1)
+        exclude = (self.root / ".git" / "info" / "exclude").read_text()
+        self.assertEqual(exclude.count("/.orchestrator/"), 1)
+        self.assertEqual(exclude.count("/.claude/settings.local.json"), 1)
+        self.assertFalse((self.root / ".gitignore").exists())  # the project's .gitignore is untouched
+
+    def test_fresh_run_refuses_uncommitted_changes(self):
+        self.commit_all()
+        (self.root / "notes.txt").write_text("my uncommitted work")
+        with self.assertRaises(SystemExit) as cm:
+            o.cmd_run(type("A", (), {"project": str(self.root), "reset": False}))
+        self.assertIn("uncommitted changes", str(cm.exception))
+        self.assertIn("notes.txt", str(cm.exception))
+        self.assertFalse((self.root / ".orchestrator" / "state.json").exists())
+
+    def test_local_files_never_count_as_uncommitted(self):
+        self.plan("A", [OK_BUILD])
+        self.plan("B", [CLEAN])
+        st = self.run_it()  # writes .orchestrator/ and .claude/settings.local.json
+        self.assertEqual(st["status"], "done")
+        self.assertEqual(o.uncommitted_changes(self.root), [])
+
+    def test_resume_allowed_with_work_in_progress(self):
+        self.plan("A", [OK_BUILD])
+        self.plan("B", [CLEAN])
+        self.commit_all()
+        p = o.Project(self.root)
+        p.sd.mkdir(exist_ok=True)
+        p.state.update({"status": "running", "phase": "review"})
+        p.save()
+        (self.root / "half_done.py").write_text("# interrupted builder work")
+        self.assertEqual(o.cmd_run(type("A", (), {"project": str(self.root), "reset": False})), None)
+
+    def test_not_a_git_repo_is_refused(self):
+        import shutil, tempfile
+        d = Path(tempfile.mkdtemp())
+        try:
+            (d / "SPEC.md").write_text("x")
+            with self.assertRaises(SystemExit) as cm:
+                o.cmd_run(type("A", (), {"project": str(d), "reset": False}))
+            self.assertIn("not a git repository", str(cm.exception))
+        finally:
+            shutil.rmtree(d)
+
+    def test_project_in_repo_subdirectory_excludes_with_prefix(self):
+        import shutil, tempfile
+        repo = Path(tempfile.mkdtemp())
+        try:
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            sub = repo / "platform"
+            o.cmd_init(type("A", (), {"project": str(sub), "builder": None, "reviewer": None}))
+            self.assertFalse((sub / ".git").exists())  # used the existing repo, no nested one
+            exclude = (repo / ".git" / "info" / "exclude").read_text()
+            self.assertIn("/platform/.orchestrator/", exclude)
+        finally:
+            shutil.rmtree(repo)
+
+    def test_personal_config_layering(self):
+        import tempfile
+        user = Path(tempfile.mkdtemp()) / "config.json"
+        user.write_text(json.dumps({"notify": {"email_to": "me@example.com", "smtp_user": "bot@example.com"},
+                                    "max_rounds": 3, "digest_hours": 5}))
+        (self.root / "orchestrator.json").write_text(json.dumps({"max_rounds": 9}))
+        old = os.environ["ORCH_USER_CONFIG"]
+        os.environ["ORCH_USER_CONFIG"] = str(user)
+        try:
+            cfg = o.Project(self.root).cfg
+        finally:
+            os.environ["ORCH_USER_CONFIG"] = old
+        self.assertEqual(cfg["notify"]["email_to"], "me@example.com")  # from personal config
+        self.assertEqual(cfg["notify"]["smtp_host"], "smtp.gmail.com")  # default kept
+        self.assertEqual(cfg["digest_hours"], 5)                         # personal
+        self.assertEqual(cfg["max_rounds"], 9)                           # project wins
 
     def test_second_runner_is_refused(self):
         sd = self.root / ".orchestrator"

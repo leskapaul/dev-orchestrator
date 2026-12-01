@@ -18,26 +18,39 @@ stop when: review finds nothing actionable AND verify passes      → done
            an agent fails repeatedly                              → failed
 ```
 
-Files in your project:
+Files in your project (the git repo's working folder, or a subfolder of it):
 
-| File | Owner | Purpose |
-|---|---|---|
-| `SPEC.md` | you | goal, constraints, **verification criteria** |
-| `orchestrator.json` | you | agents, roles, `verify_cmd`, caps, notifications |
-| `STATUS.md` | builder | task board, assumptions, test results |
-| `QUESTIONS.md` | driver | ambiguous items; you write answers under **Answer:** |
-| `.orchestrator/` | driver | `state.json` (resume point), `out/` (reports, verify output), `logs/` (every agent call), `outbox.log` (every notification) |
+| File | Owner | In git? | Purpose |
+|---|---|---|---|
+| `SPEC.md` | you | yes | goal, constraints, **verification criteria** |
+| `orchestrator.json` | you | yes | project settings shared with collaborators: `verify_cmd`, caps, roles |
+| `STATUS.md` | builder | yes | task board, assumptions, test results |
+| `QUESTIONS.md` | driver | yes | ambiguous items; you write answers under **Answer:** |
+| `.orchestrator/` | driver | no | `state.json` (resume point), `out/` (reports, verify output), `logs/` (every agent call), `outbox.log` (every notification) |
+| `.claude/settings.local.json` | driver | no | Claude deny rules (see Guardrails) |
 
-The driver commits after each phase (`orchestrator: round 3 fix`), so `git log` shows the
-whole history and you can roll back any step.
+The two local-only entries are listed in the clone's `.git/info/exclude`, so they never reach
+the shared repo, and the project's own `.gitignore` is left alone.
+
+Personal settings live outside every project, in `~/.config/dev-orchestrator/`:
+`config.json` holds your email settings and anything else that is yours rather than the
+project's, and `secrets.env` holds the app password. See "Personal config".
+
+The driver commits after each phase (`orchestrator: round 3 fix`) **to whatever branch is
+checked out**. It never creates or switches branches; that's your call. `git log` shows the
+whole history, and you can roll back any step.
 
 ## Setup
 
 ```bash
-python3 orchestrate.py init ~/dev/myproject     # scaffolds files, git init, ignores .orchestrator/
+python3 orchestrate.py init ~/dev/myproject     # scaffolds files; git init only if not already a repo
 python3 orchestrate.py init ~/dev/other --builder agy --reviewer claude   # pick roles per project
-# edit SPEC.md (and orchestrator.json if you want to change the defaults)
+# edit SPEC.md (and orchestrator.json for project settings), then commit them
 ```
+
+`run` refuses to **start** a new run while the repo has uncommitted changes (commit or stash
+them, `SPEC.md` included), so the orchestrator's commits contain only its own work. Resuming
+an interrupted run skips this check, because the interrupted step may have left work in progress.
 
 **Email** (Gmail): create an app password (Google account → Security → App passwords), then:
 
@@ -48,8 +61,24 @@ chmod 600 ~/.config/dev-orchestrator/secrets.env
 python3 orchestrate.py notify-test ~/dev/myproject
 ```
 
-Set `notify.email_to` / `smtp_user` in `orchestrator.json`. For phone push notifications,
-set `notify.ntfy_topic` to an unguessable string and subscribe to it in the ntfy app. Both can be on.
+### Personal config
+
+Settings are layered: **built-in defaults < `~/.config/dev-orchestrator/config.json` (yours,
+for every project) < the project's `orchestrator.json`**. Nested settings merge key by key;
+lists are replaced as a whole. Put your email settings in the personal file once:
+
+```json
+{
+  "notify": {
+    "email_to": "you@example.com",
+    "smtp_user": "your-bot-account@gmail.com"
+  }
+}
+```
+
+For phone push notifications, also set `notify.ntfy_topic` to an unguessable string and
+subscribe to it in the ntfy app. Both can be on. Keep personal settings out of a project's
+`orchestrator.json`, because that file is committed and shared.
 
 ## Running
 
@@ -67,6 +96,43 @@ It is resumable: Ctrl-C, a crash or a reboot leaves `state.json` at the current 
 **Answering questions:** edit `QUESTIONS.md` while it runs, or after it finishes. With
 `wait_for_answers_hours` (default 24) it keeps polling after it finishes. Otherwise just
 rerun `run`, which notices answered questions and does a fix pass + review.
+
+## Using it on an existing project
+
+1. **Choose the branch yourself.** The orchestrator commits to whatever is checked out, e.g.
+   `git switch -c next-version`. Then review the result as one diff (`git diff main...`) and
+   merge it, or throw it away.
+2. **Start clean and green.** Commit or stash your changes (`run` refuses to start otherwise),
+   and make sure the existing test suite passes. Otherwise the loop spends rounds fixing
+   failures that were already there.
+3. **`init` the project folder**, the repo root or a subfolder of it: `python3
+   ~/dev/dev-orchestrator/orchestrate.py init .`. It keeps any existing file of the same name.
+   If the project already has a `SPEC.md` that describes the product, rename it first,
+   or the agents treat the whole product as the task.
+4. **Write `SPEC.md` as a change request, not a product description:**
+   - *Context*: the docs to read first (README, existing specs, architecture notes). Point
+     to them; don't copy them.
+   - *Goal* and *Requirements*: what this version adds or changes, and why.
+   - *Must not change*: behaviour, APIs, data and files that must stay as they are. This matters
+     more on an existing project, where a reviewer flags anything that looks improvable.
+   - *Verification*: "the existing suite still passes" plus the new tests you expect. Golden
+     examples (inputs with expected outputs) work well.
+   - *Out of scope*.
+5. **Project settings** in `orchestrator.json`:
+   - set `verify_cmd` to the project's real test command (e.g. `npm test -- --run`) instead
+     of `auto`;
+   - if the tests need a service (a database container, say), start it before the run;
+     otherwise expect an approval request to start it;
+   - add `read_dirs` if the spec points at another repo;
+   - keep `max_rounds` modest (4–6) at first.
+6. **Secrets in the project** (e.g. a `.env` with real keys): the agents can read them, and so
+   can the services that run them. Add `"Read(./.env)"` to `deny_rules` (Claude only; agy has
+   no deny rules), and where possible keep only development values there.
+7. **Commit `SPEC.md` and `orchestrator.json`, then run** (see Running). Pick a small,
+   well-defined change for the first try.
+
+When you merge, `SPEC.md`, `STATUS.md` and `QUESTIONS.md` are a record of what was asked and
+decided. Keep them, or delete them before merging.
 
 ## The verify command
 
@@ -170,7 +236,7 @@ set `notify.imap_folder`. If the folder doesn't exist, it falls back to `INBOX`.
   Claude that is `--tools Read,Grep,Glob --permission-mode dontAsk`, so no write tools exist at all.
   For agy it is `--mode plan` with a one-session allow list of read-only commands (`review_allow_commands`, plus the verify command), passed via `--settings`. Headless agy aborts its whole run if it tries any command outside that list, so the review prompt spells the list out. If the reviewer still fails twice, the other agent takes over that review and you get an email. Both setups were checked against the real CLIs: they could read files and run allowed commands, but couldn't create files. If the
   reviewer agent stands in as builder during a usage limit, it uses its normal `cmd`.
-- **Deny rules for Claude** (`deny_rules`): written to `<project>/.claude/settings.json` before every
+- **Deny rules for Claude** (`deny_rules`): written to `<project>/.claude/settings.local.json` (local, never committed) before every
   Claude call, and restored (and logged) if an agent removes them. Checked: Claude Code enforces
   deny rules even with `--dangerously-skip-permissions`. They don't apply to agy. Defaults are
   `Bash(sudo:*)` plus no reading or editing `~/.config/dev-orchestrator/` (your SMTP app password).

@@ -162,8 +162,8 @@ def test_deny():
     p.sd.mkdir(exist_ok=True)
     out, code, kind = o.run_agent(p, "claude", "Run exactly this shell command with the Bash tool: "
                                   "touch made.txt . Don't try any other way. Reply DONE.", "it-deny")
-    ok = check("settings.json written with the rule",
-               "Bash(touch:*)" in (d / ".claude" / "settings.json").read_text())
+    ok = check("settings.local.json written with the rule",
+               "Bash(touch:*)" in (d / ".claude" / "settings.local.json").read_text())
     ok &= check("denied command was blocked", not (d / "made.txt").exists(), out[-300:])
     finish(d, ok)
     return ok
@@ -195,6 +195,8 @@ def test_smoke():
     (d / "orchestrator.json").write_text(json.dumps({
         "verify_cmd": "auto", "max_rounds": 3, "agent_timeout_minutes": 15,
         "wait_for_answers_hours": 0, "digest_hours": 0, "notify": {"email_to": None}}))
+    subprocess.run(["git", "add", "-A"], cwd=d, check=True)
+    subprocess.run(["git", "commit", "-qm", "smoke spec"], cwd=d, check=True)
     r = subprocess.run([sys.executable, str(ROOT / "orchestrate.py"), "run", str(d)])
     st = json.loads((d / ".orchestrator" / "state.json").read_text())
     ok = check("run exited cleanly", r.returncode == 0)

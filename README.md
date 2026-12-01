@@ -1,0 +1,214 @@
+# dev-orchestrator
+
+A small driver that takes a spec and runs **build → verify → adversarial review → fix** until it
+converges, with Claude Code as the builder and Antigravity (`agy`) as the reviewer by default.
+Everything passes between agents as files. Ambiguous items go to you as questions; everything
+else is fixed automatically. It emails you when limits hit, when it needs you, and on a schedule.
+
+Standard library Python 3.9+, one file (`orchestrate.py`).
+
+## How a run goes
+
+```
+round 1:  implement (builder) → verify (verify_cmd) → review (reviewer)
+round n:  fix (builder, reads review + verify output + your answers) → verify → review
+stop when: review finds nothing actionable AND verify passes      → done
+           review repeats an earlier set of findings              → stalled
+           max_rounds reached                                     → capped
+           an agent fails repeatedly                              → failed
+```
+
+Files in your project:
+
+| File | Owner | Purpose |
+|---|---|---|
+| `SPEC.md` | you | goal, constraints, **verification criteria** |
+| `orchestrator.json` | you | agents, roles, `verify_cmd`, caps, notifications |
+| `STATUS.md` | builder | task board, assumptions, test results |
+| `QUESTIONS.md` | driver | ambiguous items; you write answers under **Answer:** |
+| `.orchestrator/` | driver | `state.json` (resume point), `out/` (reports, verify output), `logs/` (every agent call), `outbox.log` (every notification) |
+
+The driver commits after each phase (`orchestrator: round 3 fix`), so `git log` shows the
+whole history and you can roll back any step.
+
+## Setup
+
+```bash
+python3 orchestrate.py init ~/dev/myproject     # scaffolds files, git init, ignores .orchestrator/
+python3 orchestrate.py init ~/dev/other --builder agy --reviewer claude   # pick roles per project
+# edit SPEC.md (and orchestrator.json if you want to change the defaults)
+```
+
+**Email** (Gmail): create an app password (Google account → Security → App passwords), then:
+
+```bash
+mkdir -p ~/.config/dev-orchestrator
+echo 'ORCH_SMTP_PASSWORD=xxxx xxxx xxxx xxxx' > ~/.config/dev-orchestrator/secrets.env
+chmod 600 ~/.config/dev-orchestrator/secrets.env
+python3 orchestrate.py notify-test ~/dev/myproject
+```
+
+Set `notify.email_to` / `smtp_user` in `orchestrator.json`. For phone push notifications,
+set `notify.ntfy_topic` to an unguessable string and subscribe to it in the ntfy app. Both can be on.
+
+## Running
+
+```bash
+# keep the Mac awake and survive closing the terminal:
+tmux new -s orch 'caffeinate -i python3 ~/dev/dev-orchestrator/orchestrate.py run ~/dev/myproject'
+
+python3 orchestrate.py status ~/dev/myproject   # anytime
+tail -f "$(ls -t ~/dev/myproject/.orchestrator/logs/*.log | head -1)"   # live output of the current agent call
+```
+
+It is resumable: Ctrl-C, a crash or a reboot leaves `state.json` at the current phase, and
+`run` picks up from there. `run --reset` starts over.
+
+**Answering questions:** edit `QUESTIONS.md` while it runs, or after it finishes. With
+`wait_for_answers_hours` (default 24) it keeps polling after it finishes. Otherwise just
+rerun `run`, which notices answered questions and does a fix pass + review.
+
+## The verify command
+
+`verify_cmd` is the shell command whose exit code decides pass/fail. The driver runs it itself,
+so it's the one check the agents can't argue with.
+
+- `"auto"` (the default): the builder sets up the tests and proposes the command in its round-1
+  report. The reviewer checks that it really exercises SPEC.md's verification criteria, then it is
+  **frozen** and emailed to you. If the reviewer rejects it, that becomes a normal finding and the
+  builder must fix it. The run can't finish as "done" until a command has been accepted.
+- an explicit command, e.g. `"pytest -q && ruff check ."`: used as is, and the builder is told to
+  make its tests run under exactly that command.
+- `null`: no command; "done" rests only on the reviewer.
+
+With `fail_on_zero_tests` (the default), a command that exits 0 but ran zero tests counts as a
+FAIL. This recognises unittest, pytest, cargo, jest/vitest, node --test/TAP and go test output.
+
+The orchestrator's secrets (anything in `secrets.env`, and the SMTP password variable) are
+removed from the environment of the agents and of the verify command.
+
+## Usage limits and auth
+
+When an agent's output matches `limit_patterns` (usage limit, 429, quota, ...), the driver:
+1. emails you once,
+2. switches roles to the other agent if `fallback_on_limit` is on (the default),
+3. otherwise sleeps, retrying every `limit_retry_minutes`, and keeps sending digests meanwhile.
+
+Auth failures (401, expired OAuth token, "please login") email you and retry every
+`auth_retry_minutes`. Log in again in a terminal and it carries on by itself. This matters
+because headless `claude -p` doesn't refresh an expired token.
+
+Detection is pattern-based. If an agent's limit message isn't caught, the call is logged as a
+failure. Check `.orchestrator/logs/` for the real text and add a pattern to `limit_patterns`.
+
+## Notifications you get
+
+- started / done / stalled / capped / failed / crashed (with a full digest)
+- new questions (with the question text)
+- agent hit a usage limit; agent needs login
+- a digest every `digest_hours` (default 12). For a fixed time of day instead, set `digest_hours: 0` and use cron:
+  `0 8 * * * /usr/bin/python3 ~/dev/dev-orchestrator/orchestrate.py digest ~/dev/myproject`
+
+## Config reference (defaults in `DEFAULT_CONFIG` in orchestrate.py)
+
+| key | default | notes |
+|---|---|---|
+| `agents.<name>.cmd` | see below | argv list; `{prompt}` is replaced with the prompt (omit it to pipe via stdin) |
+| `roles` | builder `claude`, reviewer `agy` | swap them, or add more agents (e.g. `codex`) |
+| `verify_cmd` | `"auto"` | see "The verify command" |
+| `fail_on_zero_tests` | true | exit 0 with zero tests run counts as a fail |
+| `max_rounds` | 6 | hard budget cap |
+| `agent_timeout_minutes` | 60 | per agent call |
+| `agent_poll_seconds` | 30 | during an agent call, how often email replies and digests are checked |
+| `max_agent_failures` | 2 | consecutive non-limit failures before giving up a phase |
+| `fallback_on_limit` | true | borrow the other agent when one is limited |
+| `wait_for_answers_hours` | 24 | keep polling `QUESTIONS.md` and email after finishing |
+| `directive` | your sentence | included in every prompt |
+| `readonly_reviewer` | true | reviewer uses the agent's `review_cmd` |
+| `review_allow_commands` | git diff/log/show/status, ls, cat, grep, … | read-only commands agy's reviewer may run |
+| `deny_rules` | sudo + secrets folder | Claude Code deny rules for the project |
+| `notify.reply_by_email` | true | read email replies over IMAP |
+| `notify.imap_folder` | `[Gmail]/All Mail` | folder searched for replies |
+
+Default agent commands:
+```json
+"claude": {"cmd": ["claude", "-p", "{prompt}", "--dangerously-skip-permissions"]},
+"agy":    {"cmd": ["agy", "--dangerously-skip-permissions", "-p", "{prompt}"]}
+```
+You can add `"--model", "..."` to either, e.g. a cheaper model for the reviewer to save budget.
+
+## Answering by email
+
+Every question and approval request arrives as its own email, with a reply token in the subject.
+**Just reply**: the text above the quoted original becomes the answer. For approvals, start the
+reply with APPROVE or DENY (you can add a note after it). Anything else counts as not approved.
+You get a short "got your answer" confirmation, and the answer is applied on the next fix pass.
+You can still answer in `QUESTIONS.md` instead.
+
+The driver polls the mailbox over IMAP, using the same Gmail app password, every
+`mail_poll_minutes` (default 5) while it runs or waits. A reply is accepted only if:
+- it comes from `notify.email_to`;
+- it is a reply (has `In-Reply-To` or starts with "Re:"), not one of the orchestrator's own emails;
+- its subject carries a token the driver issued for that exact question.
+
+Only a hash of each token is stored in `state.json`, and tokens are redacted from
+`outbox.log`, so an agent can't learn them from the project folder.
+
+Gmail folders: by default it searches `[Gmail]/All Mail`, so replies are found even if they
+skip the inbox. If your Gmail is in another language or region (e.g. `[Google Mail]/All Mail`),
+set `notify.imap_folder`. If the folder doesn't exist, it falls back to `INBOX`.
+
+## Guardrails
+
+- **Your directive** (`directive` in the config) is included in every builder and reviewer prompt.
+  Builders are told that anything outside the project directory (global installs, system or user
+  config, other repos, git push, deploys, state-changing external calls) needs approval. They list
+  those actions under `approvals` in their report and carry on with other work. You approve by
+  email, and the builder does exactly the approved action on the next pass. This is an
+  instruction to the agents, not technical enforcement.
+- **Read-only reviewer** (`readonly_reviewer: true`): the reviewer runs with `review_cmd`. For
+  Claude that is `--tools Read,Grep,Glob --permission-mode dontAsk`, so no write tools exist at all.
+  For agy it is `--mode plan` with a one-session allow list of read-only commands (`review_allow_commands`, plus the verify command), passed via `--settings`. Headless agy aborts its whole run if it tries any command outside that list, so the review prompt spells the list out. If the reviewer still fails twice, the other agent takes over that review and you get an email. Both setups were checked against the real CLIs: they could read files and run allowed commands, but couldn't create files. If the
+  reviewer agent stands in as builder during a usage limit, it uses its normal `cmd`.
+- **Deny rules for Claude** (`deny_rules`): written to `<project>/.claude/settings.json` before every
+  Claude call, and restored (and logged) if an agent removes them. Checked: Claude Code enforces
+  deny rules even with `--dangerously-skip-permissions`. They don't apply to agy. Defaults are
+  `Bash(sudo:*)` plus no reading or editing `~/.config/dev-orchestrator/` (your SMTP app password).
+  Add only what you'd never want run, using
+  [Claude Code permission rule syntax](https://code.claude.com/docs/en/settings#permission-settings).
+
+## Safety
+
+Unattended runs need the agents to skip permission prompts, so they can run any command in the
+project directory. Use a dedicated project directory, keep secrets out of it, and ideally run
+it in a VM, a container or a separate macOS user. `git` commits per phase are the undo button.
+
+Prompts live in `prompts/` and are plain markdown. Tune them to match how you like
+adversarial passes done.
+
+## Tests
+
+**Automatic, offline** (run anytime; no network, no tokens, about 10 seconds):
+```bash
+python3 -m unittest discover -s tests
+```
+- `tests/test_orchestrate.py` covers the loop logic: convergence, verify gating, the automatic
+  verify command, stall and cap detection, limit fallback, auth recovery, approvals, the question
+  round trip, waiting for answers, resume and guardrails. It drives `tests/fake_agent.py`, a
+  scripted stand-in for the agent CLIs.
+- `tests/test_transport.py` covers the code that talks to the outside world, with in-memory
+  stand-ins for SMTP, IMAP and ntfy: SSL and STARTTLS sending, reply parsing (plain and HTML),
+  token redaction, folder fallback, duplicate and late replies, network errors, poll interval,
+  agent and verify timeouts, missing binaries, and the CLI commands.
+
+**Manual integration** (real Gmail and real agents, no human step):
+```bash
+python3 tests/integration/run.py email --bot <bot>@gmail.com   # real SMTP+IMAP round trip, no tokens
+python3 tests/integration/run.py readonly    # reviewer can read but not write (claude + agy)
+python3 tests/integration/run.py deny        # Claude deny rules hold with permissions skipped
+python3 tests/integration/run.py smoke       # full loop on a tiny spec (a few agent calls)
+python3 tests/integration/run.py all --bot <bot>@gmail.com
+```
+For `email`, the bot account plays both sides: the question goes to the bot itself, and the
+script sends the "human" reply through real SMTP. Run these after changing agent commands,
+upgrading a CLI, or touching the email code.

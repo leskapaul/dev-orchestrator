@@ -1,0 +1,1209 @@
+#!/usr/bin/env python3
+"""dev-orchestrator: a file-based build -> verify -> adversarial-review -> fix loop
+driven by CLI coding agents (Claude Code, Antigravity, ...).
+
+Usage:
+  orchestrate.py init   <project>     scaffold SPEC.md, QUESTIONS.md, STATUS.md, orchestrator.json
+  orchestrate.py run    <project>     run (or resume) the loop until done / stalled / capped
+  orchestrate.py status <project>     print current state
+  orchestrate.py digest <project>     send a progress digest now (cron-friendly)
+  orchestrate.py notify-test <project> send a test notification
+
+Standard library only (Python 3.9+).
+"""
+import argparse
+import email
+import email.policy
+import imaplib
+import secrets
+import datetime as dt
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import signal
+import smtplib
+import subprocess
+import sys
+import time
+import urllib.request
+from email.message import EmailMessage
+from email.utils import parseaddr
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PROMPTS = HERE / "prompts"
+TEMPLATES = HERE / "templates"
+STATE_DIR = ".orchestrator"
+
+DEFAULT_CONFIG = {
+    "agents": {
+        "claude": {
+            "cmd": ["claude", "-p", "{prompt}", "--dangerously-skip-permissions"],
+            # read-only: only file-reading tools exist, anything else is refused
+            "review_cmd": ["claude", "-p", "{prompt}", "--tools", "Read,Grep,Glob",
+                           "--permission-mode", "dontAsk"],
+        },
+        "agy": {
+            "cmd": ["agy", "--dangerously-skip-permissions", "-p", "{prompt}"],
+            # plan mode can't edit files; headless agy aborts the whole run if it tries a
+            # command not on the allow list, so the list is spelled out in the prompt too
+            "review_cmd": ["agy", "--mode", "plan", "--settings", "{review_settings}",
+                           "-p", "{prompt}"],
+        },
+    },
+    # terminal commands a read-only reviewer may run (prefix match; the verify command is
+    # added automatically). Used by agents whose review_cmd has {review_settings}.
+    "review_allow_commands": ["git diff", "git log", "git show", "git status", "git ls-files",
+                              "git blame", "ls", "cat", "head", "tail", "wc", "grep", "pwd"],
+    "readonly_reviewer": True,
+    # extra directories agents may read (e.g. a sibling repo the spec points at). Passed as
+    # --add-dir to every agent call; headless agy refuses reads outside its workspace otherwise.
+    "read_dirs": [],
+    "directive": ("I have --dangerously-skip-permissions enabled, so you MUST not mutate or delete "
+                  "any file or resource outside the current directory without my explicit "
+                  "approval."),
+    # Claude Code permission deny rules, written to <project>/.claude/settings.json before every
+    # Claude call. They hold even with --dangerously-skip-permissions. Claude only.
+    "deny_rules": ["Bash(sudo:*)", "Read(~/.config/dev-orchestrator/**)",
+                   "Edit(~/.config/dev-orchestrator/**)"],
+    "roles": {"builder": "claude", "reviewer": "agy"},
+    "fallback_on_limit": True,
+    "verify_cmd": "auto",
+    "fail_on_zero_tests": True,
+    "verify_timeout_minutes": 30,
+    "agent_timeout_minutes": 60,
+    "agent_poll_seconds": 30,   # how often email and digests are checked during an agent call
+    "max_rounds": 6,
+    "max_agent_failures": 2,
+    "limit_retry_minutes": 30,
+    "auth_retry_minutes": 30,
+    "digest_hours": 12,
+    "wait_for_answers_hours": 24,
+    "answer_poll_minutes": 15,
+    "git_commit": True,
+    "limit_patterns": [
+        r"usage limit", r"rate.?limit", r"quota", r"\b429\b", r"resource.?exhausted",
+        r"too many requests", r"limit reached", r"limit will reset", r"out of (credits|tokens)",
+        r"overloaded",
+    ],
+    "auth_patterns": [
+        r"\b401\b", r"unauthori[sz]ed", r"authentication (failed|error)", r"invalid api key",
+        r"please (run )?/?login", r"not logged in", r"oauth token (has )?expired",
+    ],
+    "notify": {
+        "email_to": None,
+        "email_from": None,
+        "smtp_host": "smtp.gmail.com",
+        "smtp_port": 465,
+        "smtp_user": None,
+        "smtp_password_env": "ORCH_SMTP_PASSWORD",
+        "ntfy_topic": None,
+        "ntfy_server": "https://ntfy.sh",
+        "reply_by_email": True,
+        "imap_host": "imap.gmail.com",
+        "imap_folder": "[Gmail]/All Mail",
+        "mail_poll_minutes": 5,
+    },
+}
+
+SECRETS_FILE = Path.home() / ".config" / "dev-orchestrator" / "secrets.env"
+
+
+# ---------------------------------------------------------------- utilities
+
+def now():
+    return time.time()
+
+
+def ts(t=None):
+    return dt.datetime.fromtimestamp(t or now()).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def log(msg):
+    print(f"[{ts()}] {msg}", flush=True)
+
+
+def deep_merge(base, over):
+    out = dict(base)
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+SECRET_KEYS = set()
+
+
+def load_secrets():
+    if SECRETS_FILE.exists():
+        for line in SECRETS_FILE.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+                SECRET_KEYS.add(k.strip())
+
+
+def child_env(proj, extra=None):
+    """Environment for agents / verify: everything except the orchestrator's own secrets."""
+    hidden = SECRET_KEYS | {proj.cfg["notify"].get("smtp_password_env") or ""}
+    env = {k: v for k, v in os.environ.items() if k not in hidden}
+    env.update(extra or {})
+    return env
+
+
+def render(template_name, **vars_):
+    text = (PROMPTS / template_name).read_text()
+    for k, v in vars_.items():
+        text = text.replace("{{" + k + "}}", str(v))
+    return text
+
+
+REPAIRABLE = ("Expecting ',' delimiter", "Expecting ':' delimiter")
+
+
+def loads_lenient(text):
+    """json.loads that also repairs the most common agent mistake: unescaped double quotes
+    inside a string value (e.g. "detail": "Number("") is 0"). Each failure points just past a
+    quote that ended a string too early, so that quote is escaped and parsing retried."""
+    for _ in range(500):
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as e:
+            q = text.rfind('"', 0, e.pos)
+            if e.msg not in REPAIRABLE or q <= 0 or text[q - 1] == "\\":
+                raise
+            text = text[:q] + '\\"' + text[q + 1:]
+    raise json.JSONDecodeError("too many repairs", text, 0)
+
+
+def extract_json(text):
+    """Return the last parseable ```json fenced block in text (tolerating unescaped quotes)."""
+    blocks = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
+    for b in reversed(blocks):
+        try:
+            return loads_lenient(b)
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+class Project:
+    def __init__(self, root):
+        self.root = Path(root).resolve()
+        self.sd = self.root / STATE_DIR
+        self.out = self.sd / "out"
+        self.logs = self.sd / "logs"
+        cfg_path = self.root / "orchestrator.json"
+        user_cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
+        self.cfg = deep_merge(DEFAULT_CONFIG, user_cfg)
+        self.state_path = self.sd / "state.json"
+        self.state = self._load_state()
+
+    # ------------------------------------------------------------ state
+    def _load_state(self):
+        if self.state_path.exists():
+            return json.loads(self.state_path.read_text())
+        return {
+            "round": 1, "phase": "implement", "status": "new",
+            "started": now(), "last_digest": now(), "limited_until": {},
+            "fingerprints": [], "history": [], "next_qid": 1,
+            "verify_passed": None, "failures": 0, "done_at": None,
+        }
+
+    def save(self):
+        self.sd.mkdir(exist_ok=True)
+        tmp = self.state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.state, indent=2))
+        tmp.replace(self.state_path)
+
+    def event(self, msg):
+        log(msg)
+        self.state["history"].append({"t": now(), "round": self.state["round"],
+                                      "phase": self.state["phase"], "msg": msg})
+        self.state["history"] = self.state["history"][-200:]
+        self.save()
+
+    def rel(self, p):
+        return os.path.relpath(p, self.root)
+
+
+# ---------------------------------------------------------------- questions
+# QUESTIONS.md is owned by the driver. Each entry:
+#   ## Q3 [open] (round 2, review)
+#   <question text>
+#
+#   **Answer:**
+#   <your answer here; once non-empty the question counts as answered>
+# Status tags: open -> answered (auto-detected) -> applied (after a fix pass).
+
+Q_HEADER = re.compile(r"^## Q(\d+) \[(open|answered|applied)\](.*)$", re.M)
+
+
+def parse_questions(text):
+    qs = []
+    matches = list(Q_HEADER.finditer(text))
+    for i, m in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        body = text[m.end():end]
+        parts = re.split(r"\*\*Answer:\*\*", body, maxsplit=1)
+        question = parts[0].strip()
+        answer = parts[1].strip() if len(parts) > 1 else ""
+        answer = re.sub(r"<!--.*?-->", "", answer, flags=re.S).strip()
+        status = m.group(2)
+        if status == "open" and answer:
+            status = "answered"
+        qs.append({"id": int(m.group(1)), "status": status, "meta": m.group(3).strip(),
+                   "question": question, "answer": answer})
+    return qs
+
+
+def write_questions(proj, qs):
+    head = ("# Questions\n\nThe orchestrator adds items here that it judged ambiguous. "
+            "Write your answer under **Answer:** (leave the header alone). Answered questions "
+            "are applied on the next fix pass.\n\n")
+    parts = []
+    for q in qs:
+        parts.append(f"## Q{q['id']} [{q['status']}] {q['meta']}\n{q['question']}\n\n"
+                     f"**Answer:**\n{q['answer'] or '<!-- your answer -->'}\n")
+    (proj.root / "QUESTIONS.md").write_text(head + "\n".join(parts))
+
+
+def load_questions(proj):
+    p = proj.root / "QUESTIONS.md"
+    return parse_questions(p.read_text()) if p.exists() else []
+
+
+def add_questions(proj, new, source):
+    if not new:
+        return []
+    qs = load_questions(proj)
+    existing = {q["question"].strip().lower() for q in qs}
+    added = []
+    for text in new:
+        text = (text or "").strip()
+        if not text or text.lower() in existing:
+            continue
+        proj.state["next_qid"] = max([proj.state["next_qid"]] + [x["id"] + 1 for x in qs])
+        q = {"id": proj.state["next_qid"], "status": "open",
+             "meta": f"(round {proj.state['round']}, {source})", "question": text, "answer": ""}
+        proj.state["next_qid"] += 1
+        qs.append(q)
+        added.append(q)
+    if added:
+        write_questions(proj, qs)
+        proj.save()
+    return added
+
+
+# ---------------------------------------------------------------- notify
+
+def notify(proj, subject, body, redact=()):
+    n = proj.cfg["notify"]
+    name = proj.root.name
+    subject = f"[orchestrator:{name}] {subject}"
+    sent = False
+    if n.get("email_to") and n.get("smtp_user"):
+        pw = os.environ.get(n.get("smtp_password_env") or "", "")
+        if not pw:
+            log(f"email skipped: env var {n.get('smtp_password_env')} not set")
+        else:
+            try:
+                msg = EmailMessage()
+                msg["Subject"] = subject
+                msg["From"] = n.get("email_from") or n["smtp_user"]
+                msg["To"] = n["email_to"]
+                msg["X-Orchestrator"] = "1"
+                msg.set_content(body)
+                port = int(n.get("smtp_port", 465))
+                if port == 465:
+                    with smtplib.SMTP_SSL(n["smtp_host"], port, timeout=30) as s:
+                        s.login(n["smtp_user"], pw)
+                        s.send_message(msg)
+                else:
+                    with smtplib.SMTP(n["smtp_host"], port, timeout=30) as s:
+                        s.starttls()
+                        s.login(n["smtp_user"], pw)
+                        s.send_message(msg)
+                sent = True
+            except Exception as e:  # never let notification failure kill the loop
+                log(f"email failed: {e}")
+    if n.get("ntfy_topic"):
+        try:
+            req = urllib.request.Request(
+                f"{n.get('ntfy_server', 'https://ntfy.sh').rstrip('/')}/{n['ntfy_topic']}",
+                data=body[:3500].encode(), headers={"Title": subject[:200]}, method="POST")
+            urllib.request.urlopen(req, timeout=20).read()
+            sent = True
+        except Exception as e:
+            log(f"ntfy failed: {e}")
+    proj.sd.mkdir(exist_ok=True)
+    for secret in redact:  # reply tokens never land anywhere an agent can read
+        subject, body = subject.replace(secret, "[token]"), body.replace(secret, "[token]")
+    with open(proj.sd / "outbox.log", "a") as f:
+        f.write(f"\n===== {ts()} {'SENT' if sent else 'NOT SENT'}: {subject}\n{body}\n")
+    log(f"notify ({'sent' if sent else 'outbox only'}): {subject}")
+
+
+def digest_text(proj):
+    s = proj.state
+    qs = load_questions(proj)
+    open_q = [q for q in qs if q["status"] == "open"]
+    lines = [
+        f"Project: {proj.root}",
+        f"Status: {s['status']}   Round: {s['round']}/{proj.cfg['max_rounds']}   Phase: {s['phase']}",
+        f"Started: {ts(s['started'])}   Verify passed last time: {s.get('verify_passed')}",
+        f"Verify command: {verify_desc(proj)}",
+        f"Open questions: {len(open_q)}",
+    ]
+    lim = {a: ts(t) for a, t in s.get("limited_until", {}).items() if t > now()}
+    if lim:
+        lines.append(f"Rate-limited agents (retry at): {lim}")
+    lines.append("\nRecent events:")
+    since = s.get("last_digest", 0)
+    recent = [h for h in s["history"] if h["t"] >= since] or s["history"][-10:]
+    for h in recent[-40:]:
+        lines.append(f"  {ts(h['t'])}  r{h['round']} {h['phase']}: {h['msg']}")
+    for q in open_q:
+        lines.append(f"\nQ{q['id']} {q['meta']}: {q['question'][:600]}")
+    status_md = proj.root / "STATUS.md"
+    if status_md.exists():
+        lines.append("\n----- STATUS.md -----\n" + status_md.read_text()[:6000])
+    if (proj.root / ".git").exists():
+        r = subprocess.run(["git", "log", "--oneline", "-15"], cwd=proj.root,
+                           capture_output=True, text=True)
+        lines.append("\n----- git log -----\n" + r.stdout)
+    return "\n".join(lines)
+
+
+def maybe_digest(proj, force=False):
+    hours = proj.cfg.get("digest_hours") or 0
+    if force or (hours and now() - proj.state.get("last_digest", 0) >= hours * 3600):
+        notify(proj, f"digest: {proj.state['status']}, round {proj.state['round']}",
+               digest_text(proj))
+        proj.state["last_digest"] = now()
+        proj.save()
+
+
+def housekeeping(proj, force_mail=False):
+    maybe_digest(proj)
+    check_mail(proj, force=force_mail)
+
+
+def sleep_until(proj, until, reason):
+    """Sleep in chunks so digests and email replies keep flowing while we wait."""
+    while now() < until:
+        housekeeping(proj)
+        time.sleep(max(1, min(60, until - now())))
+
+
+# ---------------------------------------------------------------- agents
+
+class AgentLimited(Exception):
+    pass
+
+
+def classify_failure(proj, output, code):
+    text = output[-4000:].lower()
+    for pat in proj.cfg["auth_patterns"]:
+        if re.search(pat, text):
+            return "auth"
+    for pat in proj.cfg["limit_patterns"]:
+        if re.search(pat, text):
+            # On a clean exit only trust a match in short output (avoids false positives
+            # when the agent merely *talks* about rate limits in real work).
+            if code != 0 or len(output.strip()) < 600:
+                return "limit"
+    return "error" if code != 0 else None
+
+
+def ensure_claude_settings(proj):
+    """(Re)write deny rules into the project's Claude settings; restores them if tampered with."""
+    rules = list(proj.cfg.get("deny_rules") or [])
+    if not rules:
+        return
+    rules.append("Edit(.claude/**)")  # agents must not loosen their own rules
+    path = proj.root / ".claude" / "settings.json"
+    try:
+        cur = json.loads(path.read_text()) if path.exists() else {}
+    except json.JSONDecodeError:
+        cur = {}
+    deny = cur.setdefault("permissions", {}).setdefault("deny", [])
+    missing = [r for r in rules if r not in deny]
+    if missing:
+        if path.exists() and proj.state.get("deny_written"):
+            proj.event(f"deny rules were removed from .claude/settings.json; restored {missing}")
+        deny.extend(missing)
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(cur, indent=2) + "\n")
+    proj.state["deny_written"] = True
+
+
+def agent_cmd(proj, agent_name, role):
+    spec = proj.cfg["agents"][agent_name]
+    if role == "reviewer" and proj.cfg.get("readonly_reviewer") and spec.get("review_cmd"):
+        return spec["review_cmd"]
+    return spec["cmd"]
+
+
+def review_allowed(proj):
+    cmds = list(proj.cfg.get("review_allow_commands") or [])
+    vc = verify_cmd(proj)
+    if vc:
+        cmds.append(vc)
+        cmds += [part.strip() for part in re.split(r"&&|;", vc) if part.strip()]
+    return list(dict.fromkeys(cmds))
+
+
+def terminal_text(proj, agent_name, role):
+    base = agent_cmd(proj, agent_name, role)
+    if role != "reviewer" or base is proj.cfg["agents"][agent_name]["cmd"]:
+        return ""
+    if any("{review_settings}" in c for c in base):
+        listed = ", ".join(f"`{c}`" for c in review_allowed(proj))
+        return ("TERMINAL: you may run ONLY these terminal commands (with any arguments): "
+                f"{listed}. Any other terminal command, and any pipe, redirection or command "
+                "chaining, ends your session with nothing reported, so don't try. Use your "
+                "file-reading and search tools for everything else.")
+    return ("TERMINAL: you have no terminal in this session. Use your file-reading and search "
+            "tools; the verification output is in the file named above.")
+
+
+def with_read_dirs(proj, agent_name, base):
+    flag = proj.cfg["agents"][agent_name].get("add_dir_flag", "--add-dir")
+    extra = []
+    for d in proj.cfg.get("read_dirs") or []:
+        extra += [flag, os.path.expanduser(d)]
+    return [base[0]] + extra + list(base[1:]) if extra and flag else list(base)
+
+
+def run_agent(proj, agent_name, prompt, label, role="builder"):
+    spec = proj.cfg["agents"][agent_name]
+    base = with_read_dirs(proj, agent_name, agent_cmd(proj, agent_name, role))
+    prompt = prompt.replace("{{terminal}}", terminal_text(proj, agent_name, role))
+    settings = json.dumps({"permissions": {"allow": [f"command({c})" for c in review_allowed(proj)]}})
+    cmd = [c.replace("{review_settings}", settings).replace("{prompt}", prompt) for c in base]
+    use_stdin = not any("{prompt}" in c for c in base)
+    ensure_claude_settings(proj)
+    proj.logs.mkdir(parents=True, exist_ok=True)
+    logfile = proj.logs / f"r{proj.state['round']:02d}-{label}-{agent_name}-{dt.datetime.now():%Y%m%d-%H%M%S-%f}.log"
+    log(f"running {agent_name} for {label} (log: {proj.rel(logfile)})")
+    timeout = proj.cfg["agent_timeout_minutes"] * 60
+    poll = float(proj.cfg.get("agent_poll_seconds", 30))
+    # The log is written while the agent runs, so `tail -f` shows live progress.
+    logfile.write_text(f"$ {' '.join(base)}\n\n--- PROMPT ---\n{prompt}\n\n--- OUTPUT ---\n")
+    started, code, proc = now(), None, None
+    with open(logfile, "a", buffering=1) as lf:
+        try:
+            proc = subprocess.Popen(
+                cmd, cwd=proj.root, stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL,
+                stdout=lf, stderr=subprocess.STDOUT, text=True,
+                env=child_env(proj, spec.get("env")),
+                start_new_session=True)  # own process group, so a timeout kills its children too
+            if use_stdin:
+                proc.stdin.write(prompt)
+                proc.stdin.close()
+            while code is None:
+                left = timeout - (now() - started)
+                if left <= 0:
+                    kill_group(proc)
+                    lf.write("\n[orchestrator] TIMEOUT\n")
+                    code = -9
+                    break
+                try:
+                    code = proc.wait(timeout=max(0.05, min(poll, left)))
+                except subprocess.TimeoutExpired:
+                    # Long agent calls must not block email replies and digests.
+                    housekeeping(proj)
+        except FileNotFoundError:
+            lf.write(f"[orchestrator] command not found: {cmd[0]}\n")
+            code = 127
+        except BaseException:
+            # Ctrl-C / SIGTERM: the agent is in its own session, so stop it explicitly.
+            if proc is not None and proc.poll() is None:
+                kill_group(proc)
+            raise
+        lf.write(f"\n[orchestrator] exit={code} after {int(now() - started)}s\n")
+    output = logfile.read_text().split("--- OUTPUT ---\n", 1)[1]
+    output = output.rsplit("\n[orchestrator] exit=", 1)[0]
+    return output, code, classify_failure(proj, output, code)
+
+
+def kill_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=10)
+    except (ProcessLookupError, PermissionError):
+        pass
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+
+
+def pick_agent(proj, role):
+    primary = proj.cfg["roles"][role]
+    other = proj.cfg["roles"]["reviewer" if role == "builder" else "builder"]
+    lim = proj.state.setdefault("limited_until", {})
+    if lim.get(primary, 0) <= now():
+        return primary
+    if proj.cfg.get("fallback_on_limit") and other != primary and lim.get(other, 0) <= now():
+        log(f"{primary} is rate-limited; using {other} as {role}")
+        return other
+    return None
+
+
+def call_role(proj, role, prompt, label, report_path):
+    """Run the agent for a role, handling limits, auth failures and retries.
+    Returns (report_dict_or_None, output)."""
+    failures = 0
+    override = None  # set when the usual agent keeps failing a review
+    while True:
+        agent = pick_agent(proj, role)
+        if override and proj.state["limited_until"].get(override, 0) <= now():
+            agent = override
+        if agent is None:
+            until = min(proj.state["limited_until"].values())
+            proj.state["status"] = "paused_limit"
+            proj.save()
+            log(f"all usable agents limited; sleeping until {ts(until)}")
+            sleep_until(proj, until, "limit")
+            continue
+        if report_path.exists():
+            report_path.unlink()
+        proj.state["status"] = "running"
+        proj.save()
+        output, code, kind = run_agent(proj, agent, prompt, label, role)
+        if kind == "limit":
+            retry = now() + proj.cfg["limit_retry_minutes"] * 60
+            first = proj.state["limited_until"].get(agent, 0) <= now() - 1
+            proj.state["limited_until"][agent] = retry
+            proj.event(f"{agent} hit a usage limit during {label}; retry after {ts(retry)}")
+            if first:
+                notify(proj, f"{agent} hit a usage limit",
+                       f"{agent} reported a usage/rate limit during {label} (round "
+                       f"{proj.state['round']}). Will retry every "
+                       f"{proj.cfg['limit_retry_minutes']} min"
+                       f"{' and fall back to the other agent meanwhile' if proj.cfg.get('fallback_on_limit') else ''}."
+                       f"\n\nLast output:\n{output[-1500:]}")
+            continue
+        if kind == "auth":
+            proj.state["status"] = "paused_auth"
+            proj.event(f"{agent} authentication failure during {label}")
+            notify(proj, f"{agent} needs you to log in again",
+                   f"{agent} failed with what looks like an auth error during {label}.\n"
+                   f"Re-authenticate it (e.g. run `{proj.cfg['agents'][agent]['cmd'][0]}` "
+                   f"interactively); the orchestrator retries every "
+                   f"{proj.cfg['auth_retry_minutes']} min.\n\nLast output:\n{output[-1500:]}")
+            sleep_until(proj, now() + proj.cfg["auth_retry_minutes"] * 60, "auth")
+            continue
+        report = None
+        if report_path.exists():
+            try:
+                report = loads_lenient(report_path.read_text())
+            except json.JSONDecodeError:
+                report = None
+        if report is None:
+            report = extract_json(output)
+            if report is not None:
+                report_path.write_text(json.dumps(report, indent=2))
+        if kind is None and report is not None:
+            return report, output
+        failures += 1
+        if "cannot prompt for" in output:
+            why = "it tried a command it isn't allowed to run headless"
+        else:
+            why = f"exit {code}" if kind == "error" else "no report produced"
+        proj.event(f"{agent} {label} failed ({why}), attempt {failures}")
+        if failures >= proj.cfg["max_agent_failures"]:
+            other = next((a for a in proj.cfg["roles"].values() if a != agent), None)
+            if role == "reviewer" and other and override is None:
+                override, failures = other, 0
+                proj.event(f"{agent} failed the review repeatedly; asking {other} to review instead")
+                notify(proj, f"{agent} could not review; {other} is reviewing instead",
+                       f"{agent} failed the review {proj.cfg['max_agent_failures']} times ({why}). "
+                       f"See .orchestrator/logs/.\n\nLast output:\n{output[-1500:]}")
+                continue
+            if role == "builder" and kind is None:
+                # Work may well have happened even without a report; carry on.
+                return {"summary": "(agent produced no report)", "questions": []}, output
+            return None, output
+
+
+# ---------------------------------------------------------------- verify / git
+
+def is_auto(proj):
+    return proj.cfg.get("verify_cmd") == "auto"
+
+
+def verify_cmd(proj):
+    return proj.state.get("verify_cmd") if is_auto(proj) else proj.cfg.get("verify_cmd")
+
+
+def verify_desc(proj):
+    cmd = verify_cmd(proj)
+    if not is_auto(proj):
+        return f"`{cmd}` (set in orchestrator.json)" if cmd else "none configured"
+    if not cmd:
+        return "auto: none proposed yet"
+    return f"`{cmd}` (auto: {'accepted by reviewer, frozen' if proj.state.get('verify_frozen') else 'proposed, not yet accepted'})"
+
+
+# Test-count lines from common runners. If any are present and they add up to zero,
+# the run tested nothing, so it must not count as a pass.
+TEST_COUNT_PATTERNS = [
+    r"\bRan (\d+) tests?\b",            # python unittest
+    r"\bcollected (\d+) items?\b",      # pytest
+    r"\brunning (\d+) tests?\b",        # cargo
+    r"\bTests:.*?(\d+) total\b",        # jest / vitest
+    r"^# tests (\d+)",                  # TAP / node --test
+    r"^\S* ?tests (\d+)$",              # node --test (spec reporter)
+]
+
+
+def count_tests(output):
+    found, total = False, 0
+    for pat in TEST_COUNT_PATTERNS:
+        for m in re.finditer(pat, output, re.M):
+            found, total = True, total + int(m.group(1))
+    for _ in re.finditer(r"^ok\s+\S+", output, re.M):  # go test packages that ran
+        found, total = True, total + 1
+    if "[no test files]" in output:
+        found = True
+    return total if found else None
+
+
+def run_verify(proj):
+    cmd = verify_cmd(proj)
+    path = proj.out / f"verify-r{proj.state['round']:02d}.txt"
+    if not cmd:
+        path.write_text(f"(no verify command: {verify_desc(proj)})\n")
+        return None, path
+    log(f"verify: {cmd}")
+    try:
+        r = subprocess.run(cmd, shell=True, cwd=proj.root, capture_output=True, text=True,
+                           timeout=proj.cfg["verify_timeout_minutes"] * 60, env=child_env(proj))
+        out, code = (r.stdout or "") + (r.stderr or ""), r.returncode
+    except subprocess.TimeoutExpired:
+        out, code = "[orchestrator] verify TIMEOUT", -9
+    note = ""
+    if code == 0 and proj.cfg.get("fail_on_zero_tests") and count_tests(out) == 0:
+        code = 99
+        note = ("[orchestrator] FAIL: the command exited 0 but ran zero tests, "
+                "so nothing was verified.\n")
+    path.write_text(f"$ {cmd}\nexit={code}\n{note}\n{out[-50000:]}")
+    return code == 0, path
+
+
+def git_commit(proj, message):
+    if not proj.cfg.get("git_commit") or not (proj.root / ".git").exists():
+        return
+    subprocess.run(["git", "add", "-A"], cwd=proj.root, capture_output=True)
+    r = subprocess.run(["git", "commit", "-q", "-m", message, "--no-verify"],
+                       cwd=proj.root, capture_output=True, text=True)
+    if r.returncode == 0:
+        log(f"committed: {message}")
+
+
+# ---------------------------------------------------------------- phases
+
+def fingerprint(findings):
+    keys = sorted(re.sub(r"\W+", " ", (f.get("title") or "").lower()).strip() for f in findings)
+    return hashlib.sha1("\n".join(keys).encode()).hexdigest()
+
+
+def answered_unapplied(proj):
+    return [q for q in load_questions(proj) if q["status"] == "answered"]
+
+
+def mark_applied(proj, ids):
+    qs = load_questions(proj)
+    for q in qs:
+        if q["id"] in ids:
+            q["status"] = "applied"
+    write_questions(proj, qs)
+
+
+def answers_block(qs):
+    if not qs:
+        return "(none)"
+    return "\n\n".join(f"Q{q['id']}: {q['question']}\nANSWER: {q['answer']}" for q in qs)
+
+
+def verify_block(proj, role):
+    cmd, frozen = verify_cmd(proj), proj.state.get("verify_frozen")
+    if role == "builder":
+        if is_auto(proj) and not frozen:
+            cur = (f"\nCurrently proposed: `{cmd}`. Keep it unless the review says it is "
+                   "inadequate.") if cmd else ""
+            return ("VERIFY COMMAND: the orchestrator decides pass/fail by running ONE shell "
+                    "command that you choose. Set up the tests/checks so that a single "
+                    "non-interactive command, run from the repo root, exits 0 only when every "
+                    "verification criterion in SPEC.md passes (e.g. `python3 -m unittest "
+                    "discover`, `npm test && npx tsc --noEmit`). It must really run the tests: "
+                    "no `true`, no skipping, no watch mode, under "
+                    f"{proj.cfg['verify_timeout_minutes']} minutes. Put it in your JSON report as "
+                    f'an extra field "verify_cmd".{cur}')
+        if cmd:
+            return (f"VERIFY COMMAND: the orchestrator decides pass/fail by running `{cmd}` from "
+                    "the repo root. Make sure your tests are picked up by exactly this command. "
+                    "It is fixed; don't propose a different one.")
+        return ""
+    if is_auto(proj) and not frozen:
+        shown = f"`{cmd}`" if cmd else "NOTHING (the builder did not propose one)"
+        return ("VERIFY COMMAND CHECK: the builder chose " + shown + " as the command that "
+                "decides pass/fail. Check that it really runs tests covering SPEC.md's "
+                "verification criteria (not trivial, nothing important skipped, actually "
+                "discovers the test files). Add a field \"verify_cmd_ok\": true or false to "
+                "your JSON report. If false, also add a non-ambiguous finding titled "
+                "\"Verify command inadequate\" that says what the command should run.")
+    return ""
+
+
+INADEQUATE = "Verify command inadequate"
+
+
+def phase_build(proj, kind):
+    r = proj.state["round"]
+    report_path = proj.out / f"{kind}-r{r:02d}.json"
+    answered = answered_unapplied(proj)
+    prev_review = proj.out / f"review-r{r - 1:02d}.json"
+    prev_verify = proj.out / f"verify-r{r - 1:02d}.txt"
+    prompt = render(f"{kind}.md", round=r, report_path=proj.rel(report_path),
+                    review_path=proj.rel(prev_review) if prev_review.exists() else "(none)",
+                    verify_path=proj.rel(prev_verify) if prev_verify.exists() else "(none)",
+                    answers=answers_block(answered), verify_block=verify_block(proj, "builder"),
+                    directive=proj.cfg.get("directive") or "")
+    report, _ = call_role(proj, "builder", prompt, kind, report_path)
+    if report is None:
+        return False
+    proposed = report.get("verify_cmd")
+    if is_auto(proj) and isinstance(proposed, str) and proposed.strip():
+        proposed = proposed.strip()
+        if proj.state.get("verify_frozen"):
+            if proposed != verify_cmd(proj):
+                proj.event(f"ignored builder's attempt to change the frozen verify command "
+                           f"to `{proposed}`")
+        elif proposed != verify_cmd(proj):
+            proj.state["verify_cmd"] = proposed
+            proj.event(f"verify command proposed by builder: `{proposed}`")
+    added = add_questions(proj, report.get("questions"), kind)
+    approvals = [f"{APPROVAL_PREFIX} {a['action']}\nReason: {a.get('reason') or '(none given)'}"
+                 for a in (report.get("approvals") or [])
+                 if isinstance(a, dict) and a.get("action")]
+    added += add_questions(proj, approvals, kind)
+    if answered:
+        mark_applied(proj, {q["id"] for q in answered})
+    proj.event(f"{kind} done: {str(report.get('summary', ''))[:300]}"
+               + (f" (+{len(added)} questions)" if added else ""))
+    if added:
+        notify_questions(proj, added)
+    git_commit(proj, f"orchestrator: round {r} {kind}")
+    return True
+
+
+APPROVAL_PREFIX = "APPROVAL NEEDED:"
+TOKEN_RE = re.compile(r"\[(t-[0-9a-f]{10})\]")
+APPROVE_WORDS = {"approve", "approved", "yes", "y", "ok", "okay", "go", "lgtm"}
+DENY_WORDS = {"deny", "denied", "no", "n", "reject", "rejected", "don't", "dont"}
+
+
+def is_approval(q):
+    return q["question"].startswith(APPROVAL_PREFIX)
+
+
+def sha(text):
+    return hashlib.sha256(text.encode(errors="replace")).hexdigest()
+
+
+def new_token():
+    return "t-" + secrets.token_hex(5)
+
+
+def notify_questions(proj, added):
+    """One email per question/approval so a plain reply answers exactly that item."""
+    can_reply = bool(proj.cfg["notify"].get("reply_by_email"))
+    tokens = proj.state.setdefault("reply_tokens", {})
+    for q in added:
+        token = new_token()
+        tokens[sha(token)] = q["id"]  # only the hash is stored where agents can read it
+        proj.save()
+        if is_approval(q):
+            action = q["question"][len(APPROVAL_PREFIX):].strip().splitlines()[0]
+            subject = f"APPROVAL Q{q['id']}: {action[:70]} [{token}]"
+            how = ("Reply APPROVE or DENY as the first word (you can add a note after it). "
+                   "Nothing is done until you approve; anything other than an approval counts "
+                   "as not approved.")
+        else:
+            subject = f"Q{q['id']} needs your answer [{token}]"
+            how = "Reply with your answer above the quoted text."
+        body = (f"{q['question']}\n\n{q['meta']}\n\n"
+                + (f"{how}\nOr " if can_reply else "")
+                + f"write the answer under Q{q['id']} in {proj.root / 'QUESTIONS.md'}. "
+                  f"Work continues on everything else meanwhile.")
+        notify(proj, subject, body, redact=[token])
+
+
+# ---------------------------------------------------------------- email replies
+
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+
+
+def fetch_messages(proj):
+    """Raw messages whose subject mentions this project, from the IMAP mailbox."""
+    n = proj.cfg["notify"]
+    pw = os.environ.get(n.get("smtp_password_env") or "", "")
+    if not pw:
+        return []
+    d = dt.date.fromtimestamp(proj.state.get("started", now())) - dt.timedelta(days=1)
+    since = f"{d.day:02d}-{MONTHS[d.month - 1]}-{d.year}"
+    out = []
+    with imaplib.IMAP4_SSL(n.get("imap_host") or "imap.gmail.com", timeout=30) as M:
+        M.login(n["smtp_user"], pw)
+        typ, _ = M.select(f'"{n.get("imap_folder") or "INBOX"}"', readonly=True)
+        if typ != "OK":
+            M.select("INBOX", readonly=True)
+        typ, data = M.search(None, "SINCE", since, "SUBJECT", f'"[orchestrator:{proj.root.name}]"')
+        for i in (data[0].split() if data and data[0] else [])[-200:]:
+            typ, msgdata = M.fetch(i, "(BODY.PEEK[])")
+            if typ == "OK" and msgdata and isinstance(msgdata[0], tuple):
+                out.append(msgdata[0][1])
+    return out
+
+
+def extract_reply(text):
+    """The new text of a reply: everything above the quoted original / signature."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    out = []
+    for i, line in enumerate(lines):
+        st = line.strip()
+        if st.startswith(">") or st.startswith("-----Original") or st in ("--", "-- "):
+            break
+        if st.startswith("On ") and "wrote:" in " ".join(x.strip() for x in lines[i:i + 3]):
+            break
+        if re.match(r"^(From|Sent|Date): ", st) or st.startswith("Sent from my"):
+            break
+        out.append(line)
+    return "\n".join(out).strip()
+
+
+def normalize_approval(answer):
+    parts = re.split(r"[\s,.:;!\-]+", answer.strip(), maxsplit=1)
+    word, rest = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
+    if word in APPROVE_WORDS:
+        return "APPROVED" + (f" ({rest})" if rest else "")
+    if word in DENY_WORDS:
+        return "DENIED" + (f" ({rest})" if rest else "")
+    return f"NOT APPROVED (unclear reply: {answer})"
+
+
+def apply_reply(proj, raw, seen):
+    msg = email.message_from_bytes(raw, policy=email.policy.default)
+    key = sha(str(msg.get("Message-ID") or raw[:2000]))
+    if key in seen:
+        return
+    seen.add(key)
+    proj.state.setdefault("seen_mail", []).append(key)
+    proj.state["seen_mail"] = proj.state["seen_mail"][-1000:]
+    subject = str(msg.get("Subject") or "")
+    if msg.get("X-Orchestrator"):  # one of our own notifications
+        return
+    if not (msg.get("In-Reply-To") or subject.lower().startswith("re:")):
+        return
+    sender = parseaddr(str(msg.get("From") or ""))[1].lower()
+    if sender != (proj.cfg["notify"].get("email_to") or "").lower():
+        proj.event(f"ignored a reply from unexpected sender {sender!r}")
+        return
+    m = TOKEN_RE.search(subject)
+    qid = proj.state.get("reply_tokens", {}).get(sha(m.group(1))) if m else None
+    if qid is None:
+        return
+    part = msg.get_body(preferencelist=("plain", "html"))
+    text = part.get_content() if part else ""
+    if part is not None and part.get_content_type() == "text/html":
+        text = re.split(r"(?is)<blockquote|<div[^>]*gmail_quote", text)[0]
+        text = html.unescape(re.sub(r"(?i)<br\s*/?>|</(div|p)>", "\n", text))
+        text = re.sub(r"<[^>]+>", "", text)
+    answer = extract_reply(text)
+    if not answer:
+        return
+    qs = load_questions(proj)
+    q = next((x for x in qs if x["id"] == qid), None)
+    if q is None or q["status"] != "open":
+        proj.event(f"email reply for Q{qid} ignored: it is already {q and q['status']}")
+        return
+    q["answer"] = normalize_approval(answer) if is_approval(q) else answer
+    q["status"] = "answered"
+    write_questions(proj, qs)
+    proj.event(f"Q{qid} answered by email: {q['answer'][:120]}")
+    notify(proj, f"got your answer to Q{qid}", f"Recorded for Q{qid}:\n\n{q['answer']}\n\n"
+                                             f"It is applied on the next fix pass.")
+
+
+def check_mail(proj, force=False):
+    n = proj.cfg["notify"]
+    if not (n.get("reply_by_email") and n.get("email_to") and n.get("smtp_user")):
+        return
+    if not proj.state.get("reply_tokens"):
+        return
+    if not force and now() - proj.state.get("last_mail_check", 0) < n.get("mail_poll_minutes", 5) * 60:
+        return
+    proj.state["last_mail_check"] = now()
+    proj.save()
+    try:
+        raws = fetch_messages(proj)
+    except Exception as e:  # mail trouble must never stop the loop
+        log(f"checking email failed: {e}")
+        return
+    seen = set(proj.state.get("seen_mail", []))
+    for raw in raws:
+        try:
+            apply_reply(proj, raw, seen)
+        except Exception as e:
+            log(f"could not process an email reply: {e!r}")
+    proj.save()
+
+
+def phase_review(proj):
+    r = proj.state["round"]
+    report_path = proj.out / f"review-r{r:02d}.json"
+    verify_path = proj.out / f"verify-r{r:02d}.txt"
+    prompt = render("review.md", round=r, report_path=proj.rel(report_path),
+                    verify_path=proj.rel(verify_path), verify_block=verify_block(proj, "reviewer"),
+                    directive=proj.cfg.get("directive") or "")
+    report, _ = call_role(proj, "reviewer", prompt, "review", report_path)
+    if report is None:
+        return None
+    findings = report.get("findings") or []
+    if is_auto(proj) and not proj.state.get("verify_frozen"):
+        cmd = verify_cmd(proj)
+        if cmd and report.get("verify_cmd_ok") is True:
+            proj.state["verify_frozen"] = True
+            proj.event(f"verify command accepted by reviewer and frozen: `{cmd}`")
+            notify(proj, "verify command set",
+                   f"The builder chose, and the reviewer accepted, this pass/fail command:\n\n"
+                   f"    {cmd}\n\nIt is now frozen for the rest of the run. To override it, "
+                   f"put a command in verify_cmd in orchestrator.json and rerun.")
+        elif not any(f.get("title") == INADEQUATE for f in findings):
+            # Never converge without an accepted verify command.
+            findings.append({"title": INADEQUATE, "severity": "high", "ambiguous": False,
+                             "detail": "No verify command has been accepted yet. "
+                                       + ("Builder proposed none: propose one."
+                                          if not cmd else f"Reviewer did not accept `{cmd}`.")})
+    ambiguous = [f for f in findings if f.get("ambiguous")]
+    actionable = [f for f in findings if not f.get("ambiguous")]
+    added = add_questions(proj, [
+        (f.get("question") or f"{f.get('title')}: {f.get('detail', '')}") for f in ambiguous
+    ], "review")
+    if added:
+        notify_questions(proj, added)
+    proj.event(f"review: {len(actionable)} actionable, {len(ambiguous)} ambiguous; "
+               f"{str(report.get('summary', ''))[:200]}")
+    return actionable
+
+
+def finish(proj, status, msg):
+    proj.state["status"] = status
+    if status != "failed":  # a failed phase stays current, so `run` retries it
+        proj.state["phase"] = "done"
+    proj.state["done_at"] = now()
+    proj.state["waiting_logged"] = False
+    proj.event(msg)
+    open_q = [q for q in load_questions(proj) if q["status"] == "open"]
+    extra = f"\n\n{len(open_q)} question(s) still open in QUESTIONS.md." if open_q else ""
+    notify(proj, f"{status}: {msg}", msg + extra + "\n\n" + digest_text(proj))
+
+
+def run_loop(proj):
+    s = proj.state
+    if s["status"] == "new":
+        s["status"] = "running"
+        proj.event("started")
+        notify(proj, "started", f"Orchestrator started on {proj.root}.")
+    elif s["status"] == "failed":
+        s["status"] = "running"
+        proj.event("resuming after an earlier failure" if s["phase"] == "done"
+                   else f"resuming: retrying the {s['phase']} phase that failed")
+    first = True
+    while True:
+        housekeeping(proj, force_mail=first)
+        first = False
+        phase = s["phase"]
+        if phase == "done":
+            answered = answered_unapplied(proj)
+            if answered:
+                s["round"] += 1
+                s["phase"] = "fix"
+                s["status"] = "running"
+                proj.event(f"{len(answered)} answered question(s) found; resuming")
+                continue
+            open_q = [q for q in load_questions(proj) if q["status"] == "open"]
+            wait_h = proj.cfg.get("wait_for_answers_hours") or 0
+            if open_q and wait_h and now() - (s.get("done_at") or now()) < wait_h * 3600:
+                if not s.get("waiting_logged"):
+                    s["waiting_logged"] = True
+                    proj.event(f"waiting up to {wait_h}h for answers to {len(open_q)} open "
+                               f"question(s); Ctrl-C is safe, `run` again later resumes")
+                sleep_until(proj, now() + proj.cfg["answer_poll_minutes"] * 60, "answers")
+                continue
+            log(f"finished with status {s['status']}")
+            return
+
+        if phase in ("implement", "fix"):
+            if not phase_build(proj, phase):
+                return finish(proj, "failed", f"{phase} failed repeatedly; see logs")
+            s["phase"] = "verify"
+        elif phase == "verify":
+            passed, path = run_verify(proj)
+            s["verify_passed"] = passed
+            proj.event(f"verify: {'no command' if passed is None else ('PASS' if passed else 'FAIL')}")
+            s["phase"] = "review"
+        elif phase == "review":
+            actionable = phase_review(proj)
+            if actionable is None:
+                return finish(proj, "failed", "review failed repeatedly; see logs")
+            verify_ok = s.get("verify_passed") is not False
+            if not actionable and verify_ok and not answered_unapplied(proj):
+                finish(proj, "done", f"converged in round {s['round']}: "
+                                     "review found nothing actionable")
+                continue  # the "done" branch waits for open questions before exiting
+            fp = fingerprint(actionable)
+            if actionable and fp in s["fingerprints"]:
+                finish(proj, "stalled", "review repeated an earlier set of findings; "
+                                        "the loop is not making progress")
+                continue
+            s["fingerprints"].append(fp)
+            if s["round"] >= proj.cfg["max_rounds"]:
+                finish(proj, "capped", f"hit max_rounds={proj.cfg['max_rounds']} with "
+                                       f"{len(actionable)} finding(s) outstanding")
+                continue
+            s["round"] += 1
+            s["phase"] = "fix"
+        proj.save()
+
+
+# ---------------------------------------------------------------- commands
+
+class Lock:
+    def __init__(self, proj):
+        self.path = proj.sd / "run.pid"
+
+    def __enter__(self):
+        self.path.parent.mkdir(exist_ok=True)
+        if self.path.exists():
+            try:
+                pid = int(self.path.read_text())
+                os.kill(pid, 0)
+                sys.exit(f"another orchestrator (pid {pid}) is running on this project")
+            except (ValueError, ProcessLookupError, PermissionError):
+                pass
+        self.path.write_text(str(os.getpid()))
+        return self
+
+    def __exit__(self, *a):
+        self.path.unlink(missing_ok=True)
+
+
+def cmd_init(args):
+    root = Path(args.project).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    for name in ("SPEC.md", "STATUS.md", "QUESTIONS.md", "orchestrator.json"):
+        dst = root / name
+        if dst.exists():
+            print(f"exists, kept: {dst}")
+        else:
+            shutil.copy(TEMPLATES / name, dst)
+            print(f"created: {dst}")
+    builder, reviewer = getattr(args, "builder", None), getattr(args, "reviewer", None)
+    if builder or reviewer:
+        cfg_path = root / "orchestrator.json"
+        cfg = json.loads(cfg_path.read_text())
+        known = set(deep_merge(DEFAULT_CONFIG, cfg)["agents"])
+        roles = cfg.setdefault("roles", dict(DEFAULT_CONFIG["roles"]))
+        for role, agent in (("builder", builder), ("reviewer", reviewer)):
+            if agent:
+                if agent not in known:
+                    sys.exit(f"unknown agent {agent!r}; known: {', '.join(sorted(known))}")
+                roles[role] = agent
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
+    print(f"roles: {json.loads((root / 'orchestrator.json').read_text()).get('roles')}")
+    gi = root / ".gitignore"
+    lines = gi.read_text().splitlines() if gi.exists() else []
+    if STATE_DIR + "/" not in lines:
+        gi.write_text("\n".join(lines + [STATE_DIR + "/"]) + "\n")
+    if not (root / ".git").exists():
+        subprocess.run(["git", "init", "-q"], cwd=root)
+        print("initialised git repo (each phase gets a commit, so you can roll back)")
+    print(f"\nNext: edit {root / 'SPEC.md'} and {root / 'orchestrator.json'}, then:\n"
+          f"  caffeinate -i python3 {Path(__file__).resolve()} run {root}")
+
+
+def cmd_run(args):
+    load_secrets()
+    proj = Project(args.project)
+    if not (proj.root / "SPEC.md").exists():
+        sys.exit(f"no SPEC.md in {proj.root}; run `init` first")
+    if args.reset and proj.state_path.exists():
+        proj.state_path.unlink()
+        proj = Project(args.project)
+    proj.out.mkdir(parents=True, exist_ok=True)
+
+    def on_term(signum, frame):
+        proj.event(f"stopped by signal {signum}; rerun `run` to resume")
+        sys.exit(1)
+    signal.signal(signal.SIGTERM, on_term)
+
+    with Lock(proj):
+        try:
+            run_loop(proj)
+        except KeyboardInterrupt:
+            proj.event("interrupted; rerun `run` to resume from this phase")
+        except SystemExit:
+            raise
+        except Exception as e:
+            proj.event(f"crashed: {e!r}")
+            notify(proj, "crashed", f"{e!r}\n\nRerun `run` to resume.\n\n{digest_text(proj)}")
+            raise
+
+
+def cmd_status(args):
+    print(digest_text(Project(args.project)))
+
+
+def cmd_digest(args):
+    load_secrets()
+    maybe_digest(Project(args.project), force=True)
+
+
+def cmd_notify_test(args):
+    load_secrets()
+    proj = Project(args.project)
+    notify(proj, "test notification", "If you can read this, notifications work.")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name, fn in (("init", cmd_init), ("run", cmd_run), ("status", cmd_status),
+                     ("digest", cmd_digest), ("notify-test", cmd_notify_test)):
+        p = sub.add_parser(name)
+        p.add_argument("project")
+        if name == "init":
+            p.add_argument("--builder", help="agent that implements and fixes (default: claude)")
+            p.add_argument("--reviewer", help="agent that does the adversarial review (default: agy)")
+        if name == "run":
+            p.add_argument("--reset", action="store_true", help="discard state and start over")
+        p.set_defaults(fn=fn)
+    args = ap.parse_args(argv)
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

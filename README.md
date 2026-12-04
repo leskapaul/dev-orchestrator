@@ -173,11 +173,24 @@ project and puts it in one of these states:
 | `greenfield` | no `package.json` and only docs/metadata (`README*`, `LICENSE*`, `DESIGN*`, `*.md`, `orchestrator/`, dot-files) | the builder is told to install and initialise it if it scaffolds a JS/TS project; from then on it's `adopted` |
 | `non_js` | Python, Go, Rust, ... (manifests or source files), like dev-orchestrator itself | skipped quietly |
 
-**`init`** on an `adoptable` project runs `npm install --save-dev <code_standards_spec>` and
-`npx --no-install standards init --package-spec <code_standards_spec>`. If either fails (offline,
-no SSH access to GitHub, ...), `package.json` and `package-lock.json` are put back and any other
-files it touched are listed. Afterwards, once: `npm run format`, then commit everything before
-`run`. Skip it with `init --no-standards`.
+**Adopting it in a project** (needs Node.js 24+ and SSH access to github.com):
+1. From the project folder, run `python3 ~/dev/dev-orchestrator/orchestrate.py init .`. This is
+   safe to rerun on a project that already has an `orchestrator/` folder: existing files are kept.
+   On an `adoptable` project it runs `npm install --save-dev <code_standards_spec>` and
+   `npx --no-install standards init --package-spec <code_standards_spec>`. If either fails
+   (offline, no SSH access, ...), `package.json` and `package-lock.json` are put back and any other
+   files it touched are listed. `npm install` also writes to npm's cache in your home folder, so
+   an agent following the directive may ask for approval first. Skip adoption with
+   `init --no-standards`.
+2. Run `npm run format` once (Prettier drift is never baselined), then check that
+   `npm run standards` passes.
+3. Commit everything (`package.json`, lock file, configs, `.standards/baseline.json`, the
+   formatting, `AGENTS.md`/`CLAUDE.md`) before `run`.
+
+On a `conflict` project, adopt it by hand following the
+[code-standards README](https://github.com/leskapaul/code-standards#adopting-in-a-project),
+reconciling the existing configs, or set `"code_standards": false`. Adopting by hand works on
+any project: once the package is in `package.json`, `run` enforces it.
 
 **While enforced (`adopted`):**
 - **verify** runs `npm run standards` after `verify_cmd` passes, unless `verify_cmd` already runs

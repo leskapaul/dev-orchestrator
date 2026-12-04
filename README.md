@@ -47,6 +47,7 @@ whole history, and you can roll back any step.
 ```bash
 python3 orchestrate.py init ~/dev/myproject     # scaffolds files; git init only if not already a repo
 python3 orchestrate.py init ~/dev/other --builder agy --reviewer claude   # pick roles per project
+python3 orchestrate.py init ~/dev/webapp --no-standards   # don't adopt @paul/code-standards
 # edit orchestrator/SPEC.md (and orchestrator/config.json for project settings), then commit them
 ```
 
@@ -111,6 +112,8 @@ rerun `run`, which notices answered questions and does a fix pass + review.
    ~/dev/dev-orchestrator/orchestrate.py init .`. It keeps any of its files that already exist.
    Everything goes in an `orchestrator/` folder, so it can't collide with the project's own
    files, e.g. an existing `SPEC.md` or `SPECIFICATION.md`.
+   On a JS/TS project it also adopts `@paul/code-standards` unless existing lint/format tooling
+   could clash (see "Code standards"); then run `npm run format` once and commit the result.
 4. **Write `orchestrator/SPEC.md` as a change request, not a product description:**
    - *Context*: the docs to read first (README, existing specs, architecture notes). Point
      to them; don't copy them.
@@ -155,6 +158,52 @@ FAIL. This recognises unittest, pytest, cargo, jest/vitest, node --test/TAP and 
 The orchestrator's secrets (anything in `secrets.env`, and the SMTP password variable) are
 removed from the environment of the agents and of the verify command.
 
+## Code standards (JS/TS projects)
+
+On JavaScript/TypeScript projects the orchestrator uses
+[`@paul/code-standards`](https://github.com/leskapaul/code-standards), a ratcheting lint,
+duplication, architecture, dead-code and formatting gate, by default. Each phase it looks at the
+project and puts it in one of these states:
+
+| state | what it means | what happens |
+|---|---|---|
+| `adopted` | `@paul/code-standards` is in `package.json` (or `.standards/baseline.json` plus a `standards` script exist) | enforced: see below |
+| `adoptable` | a `package.json` with none of the tooling below | `init` installs it |
+| `conflict` | a `package.json` plus existing tooling it could clash with: `eslint.config.*`, `.eslintrc*`, `.prettierrc*`, `prettier.config.*`, `biome.json(c)`, `.jscpd.json`, `.dependency-cruiser.*`, `knip.json`, `knip.config.*`, inline `eslintConfig`/`prettier` in `package.json`, or a TypeScript outside `>=5.0.0 <6.1.0` | nothing is installed or changed; `init` and `run` list exactly what was found |
+| `greenfield` | no `package.json` and only docs/metadata (`README*`, `LICENSE*`, `DESIGN*`, `*.md`, `orchestrator/`, dot-files) | the builder is told to install and initialise it if it scaffolds a JS/TS project; from then on it's `adopted` |
+| `non_js` | Python, Go, Rust, ... (manifests or source files), like dev-orchestrator itself | skipped quietly |
+
+**`init`** on an `adoptable` project runs `npm install --save-dev <code_standards_spec>` and
+`npx --no-install standards init --package-spec <code_standards_spec>`. If either fails (offline,
+no SSH access to GitHub, ...), `package.json` and `package-lock.json` are put back and any other
+files it touched are listed. Afterwards, once: `npm run format`, then commit everything before
+`run`. Skip it with `init --no-standards`.
+
+**While enforced (`adopted`):**
+- **verify** runs `npm run standards` after `verify_cmd` passes, unless `verify_cmd` already runs
+  `standards`. Its output is appended to `verify-rNN.txt`, and a failure fails verify. The
+  zero-tests check only looks at the test command's output.
+- agy's read-only reviewer may also run `npm run standards`.
+- **prompts**: builders are told the gate is enforced, to use `npm run format` and
+  `npx standards check --update` (which only ever tightens the baseline), and to request any
+  rule/config change under `approvals` instead of making it. The reviewer must report any
+  baseline entry that grew, and any config weakening you didn't approve, as a high finding.
+- **Claude deny rules** (`protect_standards`) block edits to `.standards/**`, `eslint.config.*`,
+  `.jscpd.json`, `.dependency-cruiser.*`, `knip.json`, `.prettierrc*` and `.prettierignore`, and
+  any `standards baseline` command. These are Claude-only: an agy builder isn't blocked, and a
+  script can still write the files, so the reviewer's check is the backstop. Set
+  `"protect_standards": false` while you deliberately adopt or upgrade rules.
+
+The orchestrator never tells the agents to read the project's `AGENTS.md`; the gate stays
+`orchestrator/SPEC.md` + tests + `standards check`. (Note that `standards init` also adds a
+`CLAUDE.md`, which Claude Code reads on its own.)
+
+| key | default | |
+|---|---|---|
+| `code_standards` | `"auto"` | `true`: `run` refuses to start unless the project is `adopted` or `greenfield`. `false`: off |
+| `code_standards_spec` | `git+ssh://git@github.com:leskapaul/code-standards.git#v0.1.0` | the version `init` (and a greenfield builder) installs; bump it in your personal config |
+| `protect_standards` | `"auto"` | `"auto"`: on while enforced; `true`: always; `false`: off |
+
 ## Usage limits and auth
 
 When an agent's output matches `limit_patterns` (usage limit, 429, quota, ...), the driver:
@@ -196,6 +245,7 @@ failure. Check `orchestrator/local/logs/` for the real text and add a pattern to
 | `readonly_reviewer` | true | reviewer uses the agent's `review_cmd` |
 | `review_allow_commands` | git diff/log/show/status, ls, cat, grep, … | read-only commands agy's reviewer may run |
 | `deny_rules` | sudo + secrets folder | Claude Code deny rules for the project |
+| `code_standards`, `code_standards_spec`, `protect_standards` | `"auto"`, v0.1.0, `"auto"` | see "Code standards" |
 | `notify.reply_by_email` | true | read email replies over IMAP |
 | `notify.imap_folder` | `[Gmail]/All Mail` | folder searched for replies |
 

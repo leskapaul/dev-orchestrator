@@ -11,6 +11,8 @@ That covers anything outside this repository: installing global packages or tool
 
 {{verify_block}}
 
+{{standards_block}}
+
 Answered questions to take into account:
 {{answers}}
 

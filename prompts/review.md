@@ -14,6 +14,8 @@ Review the repository against orchestrator/SPEC.md, especially its verification 
 
 {{verify_block}}
 
+{{standards_block}}
+
 Rules:
 - Report only issues you are confident are real and worth fixing. Style nits and speculative "could be nicer" items don't count. If the work meets the spec and you find nothing substantive, return an empty findings list. That is the expected outcome once the work is good.
 - Mark a finding "ambiguous": true when the right fix is a judgement call the human should make (e.g. it trades off against another goal, changes scope, or orchestrator/SPEC.md is silent or contradictory). Then put a self-contained question in "question", with the options.

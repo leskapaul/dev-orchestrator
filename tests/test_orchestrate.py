@@ -549,7 +549,8 @@ class TestUnits(unittest.TestCase):
                          dt.datetime(2026, 12, 4, 11, 51, tzinfo=ZoneInfo("America/New_York")))
 
     def test_reviewer_told_to_quote_glob_paths(self):
-        p = type("P", (), {"cfg": dict(o.DEFAULT_CONFIG, verify_cmd="npm test")})
+        p = type("P", (), {"cfg": dict(o.DEFAULT_CONFIG, verify_cmd="npm test"),
+                           "root": Path("/nonexistent-project")})
         text = o.terminal_text(p, "agy", "reviewer")
         self.assertIn("single quotes", text)
 

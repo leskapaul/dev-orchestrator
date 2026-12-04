@@ -73,6 +73,12 @@ DEFAULT_CONFIG = {
     # Claude call. They hold even with --dangerously-skip-permissions. Claude only.
     "deny_rules": ["Bash(sudo:*)", "Read(~/.config/dev-orchestrator/**)",
                    "Edit(~/.config/dev-orchestrator/**)"],
+    # @paul/code-standards on JS/TS projects: "auto" adopts/enforces it unless existing tooling
+    # might clash; true requires it; false turns it off. See README "Code standards".
+    "code_standards": "auto",
+    "code_standards_spec": "git+ssh://git@github.com:leskapaul/code-standards.git#v0.1.0",
+    # "auto": deny Claude edits to .standards/** and lint configs while the gate is enforced
+    "protect_standards": "auto",
     "roles": {"builder": "claude", "reviewer": "agy"},
     "fallback_on_limit": True,
     "verify_cmd": "auto",
@@ -419,6 +425,245 @@ def sleep_until(proj, until, reason):
         time.sleep(max(1, min(60, until - now())))
 
 
+# ---------------------------------------------------------------- code standards
+
+CS_PACKAGE = "@paul/code-standards"
+CS_TS_RANGE = ((5, 0), (6, 1))  # the package's typescript peer range: >=5.0.0 <6.1.0
+CS_CONFLICT_GLOBS = ["eslint.config.*", ".eslintrc", ".eslintrc.*", ".prettierrc", ".prettierrc.*",
+                     "prettier.config.*", "biome.json", "biome.jsonc", ".jscpd.json",
+                     ".dependency-cruiser.*", "knip.json", "knip.config.*"]
+NON_JS_MANIFESTS = {"pyproject.toml", "requirements.txt", "setup.py", "setup.cfg", "Pipfile",
+                    "Cargo.toml", "go.mod", "Gemfile", "pom.xml", "build.gradle",
+                    "build.gradle.kts", "composer.json", "mix.exs", "Package.swift"}
+NON_JS_SOURCE = {".py", ".rs", ".go", ".rb", ".java", ".kt", ".swift", ".c", ".cc", ".cpp",
+                 ".h", ".cs", ".php", ".ex", ".exs", ".scala"}
+# what a project may contain and still count as greenfield (besides dot-files and dot-dirs)
+GREENFIELD_OK = re.compile(r"^(orchestrator|docs|(README|LICENSE|DESIGN|CHANGELOG|CONTRIBUTING)[^/]*|[^/]*\.md)$", re.I)
+# Claude deny rules that keep builders from loosening the gate. `Edit` rules cover every
+# file-writing tool (a path-scoped `Write(...)` rule is accepted but never matched).
+# `standards check --update` (only tightens the baseline) and `npm run format` stay allowed.
+STANDARDS_DENY = ["Edit(./.standards/**)", "Edit(./eslint.config.*)", "Edit(./.jscpd.json)",
+                  "Edit(./.dependency-cruiser.*)", "Edit(./knip.json)", "Edit(./.prettierrc*)",
+                  "Edit(./.prettierignore)", "Bash(*standards baseline*)"]
+PROTECTED_CONFIGS = ("`eslint.config.*`, `.jscpd.json`, `.dependency-cruiser.*`, `knip.json`, "
+                     "`.prettierrc*`, `.prettierignore`")
+
+
+def tristate(value):
+    """'auto' | True | False config values (JSON booleans or the strings)."""
+    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"
+    return value if isinstance(value, bool) else "auto"
+
+
+def _version(text):
+    m = re.search(r"(\d+)(?:\.(\d+))?", text or "")
+    return (int(m.group(1)), int(m.group(2) or 0)) if m else None
+
+
+def typescript_conflict(root, pkg):
+    """A reason string if the project's TypeScript is outside the supported peer range."""
+    declared = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}.get("typescript")
+    if declared is None:
+        return None
+    lo, hi = CS_TS_RANGE
+    installed = load_json(root / "node_modules" / "typescript" / "package.json").get("version")
+    if not installed:
+        try:
+            lock = load_json(root / "package-lock.json")
+        except json.JSONDecodeError:
+            lock = {}
+        installed = (lock.get("packages") or {}).get("node_modules/typescript", {}).get("version")
+    if installed:
+        v = _version(installed)
+        if v and not lo <= v < hi:
+            return f"typescript {installed} is installed; {CS_PACKAGE} supports >=5.0.0 <6.1.0"
+        return None
+    v = _version(declared)
+    if v is None:
+        return None  # "latest", "*", a tag...: nothing to go on
+    open_ended = declared.strip().startswith(">") and "<" not in declared
+    may_float_past = declared.strip().startswith("^") and v[0] >= 6  # ^6.0 allows 6.1+
+    if not lo <= v < hi or may_float_past or open_ended:
+        return (f"typescript {declared!r} is declared; {CS_PACKAGE} supports >=5.0.0 <6.1.0")
+    return None
+
+
+def inspect_code_standards(root):
+    """Classify a project for @paul/code-standards. Returns (state, reasons), state one of
+    adopted | adoptable | conflict | greenfield | non_js."""
+    root = Path(root)
+    pkg_path = root / "package.json"
+    if not pkg_path.exists():
+        entries = [p for p in root.iterdir()] if root.exists() else []
+        manifests = sorted(p.name for p in entries if p.name in NON_JS_MANIFESTS)
+        if manifests:
+            return "non_js", [f"no package.json; found {', '.join(manifests)}"]
+        source = None
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")
+                           and d not in ("node_modules", ORCH_DIR)]
+            if len(Path(dirpath).relative_to(root).parts) >= 3:
+                dirnames[:] = []
+            source = next((f for f in filenames if Path(f).suffix in NON_JS_SOURCE), None)
+            if source:
+                source = os.path.relpath(Path(dirpath) / source, root)
+                break
+        if source:
+            return "non_js", [f"no package.json; found non-JS/TS source such as {source}"]
+        other = sorted(p.name for p in entries
+                       if not p.name.startswith(".") and not GREENFIELD_OK.match(p.name))
+        if other:
+            return "non_js", [f"no package.json, but other project files: {', '.join(other[:8])}"]
+        return "greenfield", ["no package.json and no other project files yet"]
+    try:
+        pkg = json.loads(pkg_path.read_text())
+    except json.JSONDecodeError as e:
+        return "conflict", [f"package.json is not valid JSON ({e})"]
+    deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
+    if CS_PACKAGE in deps:
+        return "adopted", [f"{CS_PACKAGE} is in package.json"]
+    if (root / ".standards" / "baseline.json").exists() and "standards" in (pkg.get("scripts") or {}):
+        return "adopted", [".standards/baseline.json and a `standards` script exist"]
+    reasons = []
+    for pattern in CS_CONFLICT_GLOBS:
+        reasons += [f"existing config file {p.name}" for p in sorted(root.glob(pattern)) if p.is_file()]
+    reasons = list(dict.fromkeys(reasons))
+    reasons += [f"inline \"{k}\" in package.json" for k in ("eslintConfig", "prettier") if k in pkg]
+    ts_reason = typescript_conflict(root, pkg)
+    if ts_reason:
+        reasons.append(ts_reason)
+    if reasons:
+        return "conflict", reasons
+    return "adoptable", ["package.json without existing lint/format tooling"]
+
+
+def standards_state(proj):
+    """(state, reasons) for this project right now; state 'off' when code_standards is false."""
+    if tristate(proj.cfg.get("code_standards", "auto")) is False:
+        return "off", ["code_standards is false"]
+    return inspect_code_standards(proj.root)
+
+
+def standards_enforced(proj):
+    return standards_state(proj)[0] == "adopted"
+
+
+def protect_standards_active(proj):
+    setting = tristate(proj.cfg.get("protect_standards", "auto"))
+    if setting != "auto":
+        return setting
+    return standards_enforced(proj)
+
+
+def standards_cmd(proj):
+    """The gate command: the `standards` script if the project has one."""
+    try:
+        scripts = load_json(proj.root / "package.json").get("scripts") or {}
+    except json.JSONDecodeError:
+        scripts = {}
+    return "npm run standards" if "standards" in scripts else "npx --no-install standards check"
+
+
+def invokes_standards(cmd):
+    return bool(re.search(r"\bstandards\b", cmd or ""))
+
+
+def standards_block(proj, role, kind=None):
+    state, _ = standards_state(proj)
+    spec = proj.cfg.get("code_standards_spec") or ""
+    if state == "adopted" and role == "builder":
+        return (f"CODE STANDARDS: {CS_PACKAGE} is enforced as part of verification "
+                f"(`{standards_cmd(proj)}` must pass after the tests). Don't edit the lint/quality "
+                f"configs ({PROTECTED_CONFIGS}), don't hand-edit `.standards/baseline.json`, and "
+                "don't run `standards baseline` to make verification pass. If a rule or config "
+                "change is genuinely required, request it under \"approvals\" instead. Fix "
+                "formatting drift with `npm run format`, and run `npx standards check --update` "
+                "before finishing so any debt you removed tightens `.standards/baseline.json`.")
+    if state == "adopted" and role == "reviewer":
+        return ("CODE STANDARDS CHECK: inspect `git diff` for changes to `.standards/**` and to the "
+                f"lint/quality configs ({PROTECTED_CONFIGS}). Downward tightening of "
+                "`.standards/baseline.json` (from `standards check --update`) is expected and good. "
+                "Any baseline entry that grew or was newly added, and any rule or config weakening "
+                "that the human did not explicitly approve in the answered questions, is a "
+                "finding with severity \"high\".")
+    if state == "greenfield" and role == "builder" and kind == "implement":
+        return ("CODE STANDARDS: if you scaffold a new JS/TS project (a package.json), install "
+                f"{CS_PACKAGE} as a devDependency (`npm install --save-dev \"{spec}\"`), initialise "
+                f"it with `npx standards init --package-spec \"{spec}\"`, format with `npm run "
+                "format`, and make sure `npm run standards` passes with zero debt. It then runs as "
+                "part of verification.")
+    return ""
+
+
+def run_npm_step(cmd, root):
+    """Runs one adoption step with its output shown; (ok, message). Patched in tests."""
+    try:
+        r = subprocess.run(cmd, cwd=root)
+    except FileNotFoundError:
+        return False, f"{cmd[0]} not found; install Node.js 24+ first"
+    return r.returncode == 0, f"exit {r.returncode}"
+
+
+def adopt_code_standards(root, spec):
+    """npm install + standards init. On failure, package.json and package-lock.json are put
+    back as they were. Returns True on success."""
+    root = Path(root)
+    saved = {n: (root / n).read_bytes() if (root / n).exists() else None
+             for n in ("package.json", "package-lock.json")}
+    before = set(uncommitted_changes(root)) if in_git_repo(root) else set()
+    steps = [["npm", "install", "--save-dev", spec],
+             # --no-install: never fetch an unrelated "standards" package from the registry
+             ["npx", "--no-install", "standards", "init", "--package-spec", spec]]
+    for cmd in steps:
+        print(f"$ {' '.join(cmd)}")
+        ok, why = run_npm_step(cmd, root)
+        if ok:
+            continue
+        for name, content in saved.items():
+            if content is None:
+                (root / name).unlink(missing_ok=True)
+            else:
+                (root / name).write_bytes(content)
+        print(f"\n{CS_PACKAGE} was NOT adopted: `{' '.join(cmd)}` failed ({why}). "
+              "package.json and package-lock.json are restored.")
+        left = [l for l in (uncommitted_changes(root) if in_git_repo(root) else [])
+                if l not in before]
+        if left:
+            print("Other files it changed (review or `git checkout`/delete them):\n  "
+                  + "\n  ".join(left[:20]))
+        print("Fix the cause (network, ssh access to GitHub, Node.js 24+) and run `init` again, "
+              "or set \"code_standards\": false in orchestrator/config.json.")
+        return False
+    return True
+
+
+def init_code_standards(root, cfg, skip=False):
+    """The code-standards part of `init`."""
+    setting = tristate(cfg.get("code_standards", "auto"))
+    if skip or setting is False:
+        print(f"\n{CS_PACKAGE}: skipped ({'--no-standards' if skip else 'code_standards is false'}).")
+        return
+    state, reasons = inspect_code_standards(root)
+    spec = cfg.get("code_standards_spec")
+    if state == "adopted":
+        print(f"\n{CS_PACKAGE} is already configured; `run` enforces it automatically.")
+    elif state == "adoptable":
+        print(f"\nAdopting {CS_PACKAGE} ({spec}); pass --no-standards to skip.")
+        if adopt_code_standards(root, spec):
+            print(f"\n{CS_PACKAGE} adopted. Once, before `run`: `npm run format`, then commit "
+                  "everything (package.json, configs, .standards/baseline.json, formatting).")
+    elif state == "conflict":
+        print(f"\n{CS_PACKAGE} NOT adopted: this project already has tooling it could clash with:\n  "
+              + "\n  ".join(reasons) + "\nNothing was installed or changed. Adopt it by hand "
+              "(see the code-standards README), or set \"code_standards\": false in "
+              "orchestrator/config.json to silence this.")
+    elif state == "greenfield":
+        print(f"\nNo package.json yet: if the builder scaffolds a JS/TS project, it is told to "
+              f"install and configure {CS_PACKAGE}, which is then enforced.")
+    # non_js: nothing to say until there are presets for other stacks
+
+
 # ---------------------------------------------------------------- agents
 
 class AgentLimited(Exception):
@@ -477,23 +722,32 @@ def limit_reset_time(output, now_dt=None):
 def ensure_claude_settings(proj):
     """(Re)write deny rules into the project's Claude settings; restores them if tampered with."""
     rules = list(proj.cfg.get("deny_rules") or [])
-    if not rules:
-        return
-    rules.append("Edit(.claude/**)")  # agents must not loosen their own rules
+    protect = protect_standards_active(proj)
+    if protect:
+        rules += STANDARDS_DENY
     path = proj.root / ".claude" / "settings.local.json"  # personal; excluded from git
+    if not rules and not path.exists():
+        return
+    if rules:
+        rules.append("Edit(.claude/**)")  # agents must not loosen their own rules
     try:
         cur = json.loads(path.read_text()) if path.exists() else {}
     except json.JSONDecodeError:
         cur = {}
     deny = cur.setdefault("permissions", {}).setdefault("deny", [])
     missing = [r for r in rules if r not in deny]
-    if missing:
-        if path.exists() and proj.state.get("deny_written"):
-            proj.event(f"deny rules were removed from .claude/settings.local.json; restored {missing}")
-        deny.extend(missing)
+    # protection switched off (protect_standards: false, or the gate no longer applies)
+    stale = [] if protect else [r for r in deny if r in STANDARDS_DENY]
+    if missing or stale:
+        tracked = set(proj.state.get("deny_written") or []) if isinstance(
+            proj.state.get("deny_written"), list) else set()
+        lost = [r for r in missing if r in tracked]
+        if path.exists() and lost:
+            proj.event(f"deny rules were removed from .claude/settings.local.json; restored {lost}")
+        deny[:] = [r for r in deny if r not in stale] + missing
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps(cur, indent=2) + "\n")
-    proj.state["deny_written"] = True
+    proj.state["deny_written"] = rules
 
 
 def agent_cmd(proj, agent_name, role):
@@ -509,6 +763,8 @@ def review_allowed(proj):
     if vc:
         cmds.append(vc)
         cmds += [part.strip() for part in re.split(r"&&|;", vc) if part.strip()]
+    if standards_enforced(proj):
+        cmds.append(standards_cmd(proj))
     return list(dict.fromkeys(cmds))
 
 
@@ -767,7 +1023,23 @@ def run_verify(proj):
         code = 99
         note = ("[orchestrator] FAIL: the command exited 0 but ran zero tests, "
                 "so nothing was verified.\n")
-    path.write_text(f"$ {cmd}\nexit={code}\n{note}\n{out[-50000:]}")
+    text = f"$ {cmd}\nexit={code}\n{note}\n{out[-50000:]}"
+    if code == 0 and standards_enforced(proj) and not invokes_standards(cmd):
+        # zero-test detection above only ever sees the test command's own output
+        gate = standards_cmd(proj)
+        log(f"verify: {gate}")
+        try:
+            r = subprocess.run(gate, shell=True, cwd=proj.root, capture_output=True, text=True,
+                               timeout=proj.cfg["verify_timeout_minutes"] * 60, env=child_env(proj))
+            sout, scode = (r.stdout or "") + (r.stderr or ""), r.returncode
+        except subprocess.TimeoutExpired:
+            sout, scode = "[orchestrator] standards TIMEOUT", -9
+        verdict = "" if scode == 0 else (f"[orchestrator] FAIL: {CS_PACKAGE} gate failed; "
+                                         "the tests passed but the code standards did not.\n")
+        text += f"\n\n$ {gate}\nexit={scode}\n{verdict}\n{sout[-50000:]}"
+        if scode != 0:
+            code = scode
+    path.write_text(text)
     return code == 0, path
 
 
@@ -849,6 +1121,7 @@ def phase_build(proj, kind):
                     review_path=proj.rel(prev_review) if prev_review.exists() else "(none)",
                     verify_path=proj.rel(prev_verify) if prev_verify.exists() else "(none)",
                     answers=answers_block(answered), verify_block=verify_block(proj, "builder"),
+                    standards_block=standards_block(proj, "builder", kind),
                     directive=proj.cfg.get("directive") or "")
     report, _ = call_role(proj, "builder", prompt, kind, report_path)
     if report is None:
@@ -1046,6 +1319,7 @@ def phase_review(proj):
     verify_path = proj.out / f"verify-r{r:02d}.txt"
     prompt = render("review.md", round=r, report_path=proj.rel(report_path),
                     verify_path=proj.rel(verify_path), verify_block=verify_block(proj, "reviewer"),
+                    standards_block=standards_block(proj, "reviewer"),
                     directive=proj.cfg.get("directive") or "")
     report, _ = call_role(proj, "reviewer", prompt, "review", report_path)
     if report is None:
@@ -1076,6 +1350,13 @@ def phase_review(proj):
     proj.event(f"review: {len(actionable)} actionable, {len(ambiguous)} ambiguous; "
                f"{str(report.get('summary', ''))[:200]}")
     return actionable
+
+
+def converged_message(proj):
+    open_ids = [f"Q{q['id']}" for q in load_questions(proj) if q["status"] == "open"]
+    if open_ids:
+        return f"converged in round {proj.state['round']}, waiting on {', '.join(open_ids)}"
+    return f"converged in round {proj.state['round']}: review found nothing actionable"
 
 
 def finish(proj, status, msg):
@@ -1140,8 +1421,7 @@ def run_loop(proj):
                 return finish(proj, "failed", "review failed repeatedly; see logs")
             verify_ok = s.get("verify_passed") is not False
             if not actionable and verify_ok and not answered_unapplied(proj):
-                finish(proj, "done", f"converged in round {s['round']}: "
-                                     "review found nothing actionable")
+                finish(proj, "done", converged_message(proj))
                 continue  # the "done" branch waits for open questions before exiting
             fp = fingerprint(actionable)
             if actionable and fp in s["fingerprints"]:
@@ -1208,6 +1488,9 @@ def cmd_init(args):
         subprocess.run(["git", "init", "-q"], cwd=root)
         print("initialised git repo (each phase gets a commit, so you can roll back)")
     exclude_local_files(root)
+    cfg = deep_merge(deep_merge(DEFAULT_CONFIG, load_json(user_config_path())),
+                     load_json(root / ORCH_DIR / "config.json"))
+    init_code_standards(root, cfg, skip=getattr(args, "no_standards", False))
     if not user_config_path().exists():
         print(f"\nNo personal config yet: put your email settings in {user_config_path()}\n"
               f"(see README: 'Personal config'). Until then notifications go to {STATE_DIR}/outbox.log.")
@@ -1270,6 +1553,7 @@ def cmd_run(args):
         if dirty:
             sys.exit("uncommitted changes; commit or stash them first (including orchestrator/SPEC.md), "
                      "on the branch you want the work on:\n  " + "\n  ".join(dirty[:20]))
+    check_standards_at_start(proj)
     proj.out.mkdir(parents=True, exist_ok=True)
 
     def on_term(signum, frame):
@@ -1288,6 +1572,22 @@ def cmd_run(args):
             proj.event(f"crashed: {e!r}")
             notify(proj, "crashed", f"{e!r}\n\nRerun `run` to resume.\n\n{digest_text(proj)}")
             raise
+
+
+def check_standards_at_start(proj):
+    setting = tristate(proj.cfg.get("code_standards", "auto"))
+    if setting is False:
+        return
+    state, reasons = inspect_code_standards(proj.root)
+    if setting is True and state not in ("adopted", "greenfield"):
+        sys.exit(f"code_standards is true but {CS_PACKAGE} is not set up here ({state}: "
+                 + "; ".join(reasons) + "). Run `init` to adopt it, adopt it by hand, or set "
+                 f"\"code_standards\" to \"auto\" or false in {ORCH_DIR}/config.json.")
+    if state == "conflict":
+        proj.event(f"{CS_PACKAGE} not enforced: existing tooling could clash ("
+                   + "; ".join(reasons) + "). Adopt it by hand or set code_standards: false.")
+    elif state == "adopted":
+        log(f"{CS_PACKAGE} is enforced: `{standards_cmd(proj)}` runs as part of verify")
 
 
 def cmd_status(args):
@@ -1315,6 +1615,8 @@ def main(argv=None):
         if name == "init":
             p.add_argument("--builder", help="agent that implements and fixes (default: claude)")
             p.add_argument("--reviewer", help="agent that does the adversarial review (default: agy)")
+            p.add_argument("--no-standards", action="store_true",
+                           help=f"don't adopt {CS_PACKAGE} in a JS/TS project")
         if name == "run":
             p.add_argument("--reset", action="store_true", help="discard state and start over")
         p.set_defaults(fn=fn)

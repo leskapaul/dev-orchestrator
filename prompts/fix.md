@@ -12,6 +12,8 @@ That covers anything outside this repository: installing global packages or tool
 
 {{verify_block}}
 
+{{standards_block}}
+
 Do this:
 1. Fix every actionable finding, any verification failures, and apply the answers above. If you judge that a finding is wrong, don't apply it; say why in orchestrator/STATUS.md.
 2. Don't gold-plate: change only what the findings, failures and answers require.

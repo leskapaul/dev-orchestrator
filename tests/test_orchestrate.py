@@ -245,7 +245,9 @@ class TestAutoVerify(Base):
         self.assertIn("It is fixed", self.prompts("A"))
 
     def test_zero_tests_is_a_failure(self):
-        self.config({"verify_cmd": UNITTEST})
+        # Python 3.12+ unittest exits 5 when no tests ran; map that to 0 to stand in for
+        # runners (and older Pythons) that report success, which the guard must catch.
+        self.config({"verify_cmd": UNITTEST + " || test $? -eq 5"})
         self.plan("A", [OK_BUILD, {**OK_BUILD, "write": {"test_app.py": REAL_TEST}}])
         self.plan("B", [CLEAN, CLEAN])
         st = self.run_it()
@@ -343,6 +345,27 @@ class TestGuardrails(Base):
         self.assertIn("isn't allowed to run headless", hist)
         self.assertIn("asking A to review instead", hist)
         self.assertIn("MODE=ro", self.prompts("A"))
+        calls = self.prompts("B").split("=====CALL ")
+        self.assertNotIn("unquoted glob characters", calls[1])  # first attempt: plain prompt
+        self.assertIn("unquoted glob characters", calls[2])     # one retry with the quoting note
+        self.assertNotIn("unquoted glob characters", self.prompts("A"))
+
+    def test_refused_review_command_retried_once_with_quoting_note(self):
+        blocked = {"say": 'jetski: no output produced — a tool required the "command" permission that headless mode cannot prompt for'}
+        self.config({**json.loads((self.root / "orchestrator" / "config.json").read_text()),
+                     "max_agent_failures": 1})  # the noted retry happens even before a handover
+        self.plan("A", [OK_BUILD])
+        self.plan("B", [blocked, CLEAN])
+        st = self.run_it()
+        self.assertEqual(st["status"], "done")
+        calls = self.prompts("B").split("=====CALL ")[1:]
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("NOTE: your previous attempt", calls[0])
+        self.assertIn("NOTE: your previous attempt", calls[1])
+        self.assertIn("single quotes", calls[1])
+        hist = json.dumps(st["history"])
+        self.assertIn("note to quote glob paths", hist)
+        self.assertNotIn("review instead", hist)
 
     def test_directive_in_every_prompt(self):
         self.plan("A", [OK_BUILD])
@@ -498,6 +521,37 @@ class TestUnits(unittest.TestCase):
         self.assertIsNone(o.classify_failure(p, long_ok, 0))
         self.assertEqual(o.classify_failure(p, "You've hit your usage limit", 0), "limit")
         self.assertEqual(o.classify_failure(p, "boom", 2), "error")
+
+    def test_claude_five_hour_limit_is_a_limit(self):
+        p = type("P", (), {"cfg": o.DEFAULT_CONFIG})
+        msg = "You've hit your 5-hour limit \u00b7 resets 11:50am (America/New_York)\n"
+        self.assertEqual(o.classify_failure(p, msg, 1), "limit")
+        self.assertEqual(o.classify_failure(p, "Weekly limit reached, resets Mon 9am", 1), "limit")
+
+    def test_limit_reset_time_parsed(self):
+        import datetime as dt
+        base = dt.datetime(2026, 12, 4, 10, 49)
+        got = o.limit_reset_time("You've hit your 5-hour limit \u00b7 resets 11:50am", base)
+        self.assertEqual(dt.datetime.fromtimestamp(got), dt.datetime(2026, 12, 4, 11, 51))
+        got = o.limit_reset_time("limit \u00b7 resets 9am", base)  # already past: tomorrow
+        self.assertEqual(dt.datetime.fromtimestamp(got), dt.datetime(2026, 12, 5, 9, 1))
+        got = o.limit_reset_time("resets 12:30pm", base)
+        self.assertEqual(dt.datetime.fromtimestamp(got), dt.datetime(2026, 12, 4, 12, 31))
+        self.assertIsNone(o.limit_reset_time("boom", base))
+        self.assertIsNone(o.limit_reset_time("resets 13:00pm", base))
+
+    def test_limit_reset_time_uses_named_time_zone(self):
+        import datetime as dt
+        from zoneinfo import ZoneInfo
+        base = dt.datetime(2026, 12, 4, 15, 0, tzinfo=dt.timezone.utc)  # 10:00 in New York
+        got = o.limit_reset_time("You've hit your 5-hour limit \u00b7 resets 11:50am (America/New_York)", base)
+        self.assertEqual(dt.datetime.fromtimestamp(got, ZoneInfo("America/New_York")),
+                         dt.datetime(2026, 12, 4, 11, 51, tzinfo=ZoneInfo("America/New_York")))
+
+    def test_reviewer_told_to_quote_glob_paths(self):
+        p = type("P", (), {"cfg": dict(o.DEFAULT_CONFIG, verify_cmd="npm test")})
+        text = o.terminal_text(p, "agy", "reviewer")
+        self.assertIn("single quotes", text)
 
 
 if __name__ == "__main__":

@@ -160,7 +160,8 @@ removed from the environment of the agents and of the verify command.
 When an agent's output matches `limit_patterns` (usage limit, 429, quota, ...), the driver:
 1. emails you once,
 2. switches roles to the other agent if `fallback_on_limit` is on (the default),
-3. otherwise sleeps, retrying every `limit_retry_minutes`, and keeps sending digests meanwhile.
+3. otherwise sleeps until the reset time the agent reported (e.g. Claude's "resets 11:50am
+   (America/New_York)"), or every `limit_retry_minutes` if none, and keeps sending digests meanwhile.
 
 Auth failures (401, expired OAuth token, "please login") email you and retry every
 `auth_retry_minutes`. Log in again in a terminal and it carries on by itself. This matters
@@ -236,7 +237,7 @@ set `notify.imap_folder`. If the folder doesn't exist, it falls back to `INBOX`.
   instruction to the agents, not technical enforcement.
 - **Read-only reviewer** (`readonly_reviewer: true`): the reviewer runs with `review_cmd`. For
   Claude that is `--tools Read,Grep,Glob --permission-mode dontAsk`, so no write tools exist at all.
-  For agy it is `--mode plan` with a one-session allow list of read-only commands (`review_allow_commands`, plus the verify command), passed via `--settings`. Headless agy aborts its whole run if it tries any command outside that list, so the review prompt spells the list out. If the reviewer still fails twice, the other agent takes over that review and you get an email. Both setups were checked against the real CLIs: they could read files and run allowed commands, but couldn't create files. If the
+  For agy it is `--mode plan` with a one-session allow list of read-only commands (`review_allow_commands`, plus the verify command), passed via `--settings`. Headless agy aborts its whole run if it tries any command outside that list, so the review prompt spells the list out. It also refuses allowed commands whose paths contain unquoted glob characters (`src/app/[id]/page.tsx`), so the prompt tells it to single-quote them, and a review that ends this way is retried once with a reminder. If the reviewer still fails twice, the other agent takes over that review and you get an email. Both setups were checked against the real CLIs: they could read files and run allowed commands, but couldn't create files. If the
   reviewer agent stands in as builder during a usage limit, it uses its normal `cmd`.
 - **Deny rules for Claude** (`deny_rules`): written to `<project>/.claude/settings.local.json` (local, never committed) before every
   Claude call, and restored (and logged) if an agent removes them. Checked: Claude Code enforces

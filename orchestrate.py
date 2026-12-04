@@ -92,6 +92,8 @@ DEFAULT_CONFIG = {
         r"usage limit", r"rate.?limit", r"quota", r"\b429\b", r"resource.?exhausted",
         r"too many requests", r"limit reached", r"limit will reset", r"out of (credits|tokens)",
         r"overloaded",
+        # Claude Code: "You've hit your 5-hour limit · resets 11:50am (America/New_York)"
+        r"hit your [\w -]{0,30}limit", r"\blimit\b[^\n]{0,40}\bresets?\b",
     ],
     "auth_patterns": [
         r"\b401\b", r"unauthori[sz]ed", r"authentication (failed|error)", r"invalid api key",
@@ -437,6 +439,41 @@ def classify_failure(proj, output, code):
     return "error" if code != 0 else None
 
 
+RESET_RE = re.compile(r"\bresets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b"
+                      r"(?:\s*\(([A-Za-z_]+(?:/[A-Za-z0-9_+-]+)+)\))?", re.I)
+
+
+def limit_reset_time(output, now_dt=None):
+    """Epoch seconds when a reported usage limit resets ("resets 11:50am (America/New_York)"),
+    or None. Without a time zone the time is read as local time; a time already past means
+    tomorrow."""
+    m = RESET_RE.search(output[-4000:])
+    if not m:
+        return None
+    hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), m.group(3).lower()
+    if not 1 <= hour <= 12 or minute > 59:
+        return None
+    hour %= 12
+    if ampm == "pm":
+        hour += 12
+    tz = None
+    if m.group(4):
+        try:
+            from zoneinfo import ZoneInfo
+            tz = ZoneInfo(m.group(4))
+        except Exception:
+            tz = None
+    now_dt = now_dt or dt.datetime.now(dt.timezone.utc)
+    if tz is not None:
+        now_dt = now_dt.astimezone(tz)
+    elif now_dt.tzinfo is not None:
+        now_dt = now_dt.astimezone()  # local time
+    at = now_dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if at <= now_dt:
+        at += dt.timedelta(days=1)
+    return at.timestamp() + 60  # a minute of slack after the reset
+
+
 def ensure_claude_settings(proj):
     """(Re)write deny rules into the project's Claude settings; restores them if tampered with."""
     rules = list(proj.cfg.get("deny_rules") or [])
@@ -483,7 +520,10 @@ def terminal_text(proj, agent_name, role):
         listed = ", ".join(f"`{c}`" for c in review_allowed(proj))
         return ("TERMINAL: you may run ONLY these terminal commands (with any arguments): "
                 f"{listed}. Any other terminal command, and any pipe, redirection or command "
-                "chaining, ends your session with nothing reported, so don't try. Use your "
+                "chaining, ends your session with nothing reported, so don't try. Put every path "
+                "or argument that contains [ ] * ? or other glob characters in single quotes "
+                "(e.g. `git diff main...HEAD -- 'src/app/[id]/page.tsx'`); unquoted, the "
+                "command is refused the same way. Use your "
                 "file-reading and search tools for everything else.")
     return ("TERMINAL: you have no terminal in this session. Use your file-reading and search "
             "tools; the verification output is in the file named above.")
@@ -575,11 +615,18 @@ def pick_agent(proj, role):
     return None
 
 
+QUOTE_NOTE = ("NOTE: your previous attempt at this task ended because a terminal command was "
+              "refused, probably because a path in it had unquoted glob characters ([ ] * ?). "
+              "Put any such path or argument in single quotes, e.g. "
+              "`git diff main...HEAD -- 'src/app/[id]/page.tsx'`.\n\n")
+
+
 def call_role(proj, role, prompt, label, report_path):
     """Run the agent for a role, handling limits, auth failures and retries.
     Returns (report_dict_or_None, output)."""
     failures = 0
     override = None  # set when the usual agent keeps failing a review
+    quote_note_for = None  # agent that was refused a command and is retrying with QUOTE_NOTE
     while True:
         agent = pick_agent(proj, role)
         if override and proj.state["limited_until"].get(override, 0) <= now():
@@ -595,16 +642,17 @@ def call_role(proj, role, prompt, label, report_path):
             report_path.unlink()
         proj.state["status"] = "running"
         proj.save()
-        output, code, kind = run_agent(proj, agent, prompt, label, role)
+        sent = QUOTE_NOTE + prompt if agent == quote_note_for else prompt
+        output, code, kind = run_agent(proj, agent, sent, label, role)
         if kind == "limit":
-            retry = now() + proj.cfg["limit_retry_minutes"] * 60
+            retry = limit_reset_time(output) or now() + proj.cfg["limit_retry_minutes"] * 60
             first = proj.state["limited_until"].get(agent, 0) <= now() - 1
             proj.state["limited_until"][agent] = retry
             proj.event(f"{agent} hit a usage limit during {label}; retry after {ts(retry)}")
             if first:
                 notify(proj, f"{agent} hit a usage limit",
                        f"{agent} reported a usage/rate limit during {label} (round "
-                       f"{proj.state['round']}). Will retry every "
+                       f"{proj.state['round']}). Will retry at {ts(retry)}, then every "
                        f"{proj.cfg['limit_retry_minutes']} min"
                        f"{' and fall back to the other agent meanwhile' if proj.cfg.get('fallback_on_limit') else ''}."
                        f"\n\nLast output:\n{output[-1500:]}")
@@ -637,6 +685,12 @@ def call_role(proj, role, prompt, label, report_path):
         else:
             why = f"exit {code}" if kind == "error" else "no report produced"
         proj.event(f"{agent} {label} failed ({why}), attempt {failures}")
+        if role == "reviewer" and "cannot prompt for" in output and quote_note_for is None:
+            # Usually an allowed command refused for unquoted glob characters in a path:
+            # retry once with a reminder before counting towards a handover.
+            quote_note_for = agent
+            proj.event(f"retrying {agent} {label} once with a note to quote glob paths")
+            continue
         if failures >= proj.cfg["max_agent_failures"]:
             other = next((a for a in proj.cfg["roles"].values() if a != agent), None)
             if role == "reviewer" and other and override is None:

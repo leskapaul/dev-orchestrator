@@ -76,7 +76,7 @@ DEFAULT_CONFIG = {
     # @paul/code-standards on JS/TS projects: "auto" adopts/enforces it unless existing tooling
     # might clash; true requires it; false turns it off. See README "Code standards".
     "code_standards": "auto",
-    "code_standards_spec": "git+ssh://git@github.com:leskapaul/code-standards.git#v0.1.0",
+    "code_standards_spec": "git+https://github.com/leskapaul/code-standards.git#v0.1.0",
     # "auto": deny Claude edits to .standards/** and lint configs while the gate is enforced
     "protect_standards": "auto",
     "roles": {"builder": "claude", "reviewer": "agy"},
@@ -632,7 +632,7 @@ def adopt_code_standards(root, spec):
         if left:
             print("Other files it changed (review or `git checkout`/delete them):\n  "
                   + "\n  ".join(left[:20]))
-        print("Fix the cause (network, ssh access to GitHub, Node.js 24+) and run `init` again, "
+        print("Fix the cause (network, access to GitHub, Node.js 24+) and run `init` again, "
               "or set \"code_standards\": false in orchestrator/config.json.")
         return False
     return True

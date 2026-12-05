@@ -173,12 +173,12 @@ project and puts it in one of these states:
 | `greenfield` | no `package.json` and only docs/metadata (`README*`, `LICENSE*`, `DESIGN*`, `*.md`, `orchestrator/`, dot-files) | the builder is told to install and initialise it if it scaffolds a JS/TS project; from then on it's `adopted` |
 | `non_js` | Python, Go, Rust, ... (manifests or source files), like dev-orchestrator itself | skipped quietly |
 
-**Adopting it in a project** (needs Node.js 24+ and SSH access to github.com):
+**Adopting it in a project** (needs Node.js 24+):
 1. From the project folder, run `python3 ~/dev/dev-orchestrator/orchestrate.py init .`. This is
    safe to rerun on a project that already has an `orchestrator/` folder: existing files are kept.
    On an `adoptable` project it runs `npm install --save-dev <code_standards_spec>` and
    `npx --no-install standards init --package-spec <code_standards_spec>`. If either fails
-   (offline, no SSH access, ...), `package.json` and `package-lock.json` are put back and any other
+   (offline, Node.js too old, ...), `package.json` and `package-lock.json` are put back and any other
    files it touched are listed. `npm install` also writes to npm's cache in your home folder, so
    an agent following the directive may ask for approval first. Skip adoption with
    `init --no-standards`.
@@ -214,7 +214,7 @@ The orchestrator never tells the agents to read the project's `AGENTS.md`; the g
 | key | default | |
 |---|---|---|
 | `code_standards` | `"auto"` | `true`: `run` refuses to start unless the project is `adopted` or `greenfield`. `false`: off |
-| `code_standards_spec` | `git+ssh://git@github.com:leskapaul/code-standards.git#v0.1.0` | the version `init` (and a greenfield builder) installs; bump it in your personal config |
+| `code_standards_spec` | `git+https://github.com/leskapaul/code-standards.git#v0.1.0` | the version `init` (and a greenfield builder) installs; bump it in your personal config |
 | `protect_standards` | `"auto"` | `"auto"`: on while enforced; `true`: always; `false`: off |
 
 ## Usage limits and auth
@@ -344,3 +344,7 @@ python3 tests/integration/run.py all --bot <bot>@gmail.com
 For `email`, the bot account plays both sides: the question goes to the bot itself, and the
 script sends the "human" reply through real SMTP. Run these after changing agent commands,
 upgrading a CLI, or touching the email code.
+
+## License
+
+Apache-2.0, see [LICENSE](./LICENSE).

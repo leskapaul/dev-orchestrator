@@ -182,6 +182,8 @@ class TestPromptsAndVerify(Base):
         self.assertIn("is enforced as part of verification", self.block("builder", "implement"))
         self.assertIn("approvals", self.block("builder", "fix"))
         self.assertIn("standards check --update", self.block("builder", "fix"))
+        self.assertIn("runs the gate itself", self.block("builder", "fix"))
+        self.assertIn("just once", self.block("builder", "fix"))
         self.assertIn('severity "high"', self.block("reviewer"))
 
     def test_blocks_empty_when_off_conflict_or_non_js(self):

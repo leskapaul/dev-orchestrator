@@ -17,7 +17,7 @@ That covers anything outside this repository: installing global packages or tool
 Do this:
 1. Fix every actionable finding, any verification failures, and apply the answers above. If you judge that a finding is wrong, don't apply it; say why in orchestrator/STATUS.md.
 2. Don't gold-plate: change only what the findings, failures and answers require.
-3. Run the tests or checks. Update orchestrator/STATUS.md (tasks, state, test results, which findings you fixed or rejected).
+3. Run the tests and checks relevant to what you changed (new or affected test files, typecheck, linters). Don't run the whole verification command more than once: the orchestrator runs it (and the code-standards gate, if enforced) as soon as you finish, and its output comes back to you in the next round. Finish and report rather than waiting on long full-suite runs. Update orchestrator/STATUS.md (tasks, state, test results, which findings you fixed or rejected).
 4. If something new turns out to be genuinely ambiguous, pick the conservative option and add a question to your report.
 5. Don't edit orchestrator/QUESTIONS.md or anything under orchestrator/local/ except the report file below.
 

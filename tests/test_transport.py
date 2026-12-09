@@ -292,6 +292,10 @@ class TestTimeouts(Base):
         self.assertEqual(st["status"], "done")
         logs = "".join(f.read_text() for f in (self.root / "orchestrator" / "local" / "logs").glob("r01-implement-*"))
         self.assertIn("TIMEOUT", logs)
+        calls = self.prompts("A").split("=====CALL ")[1:]
+        self.assertNotIn("ran out of time", calls[0])
+        self.assertIn("ran out of time", calls[1])  # the retry is told why the last one died
+        self.assertIn("timed out after", json.dumps(st["history"]))
 
     def test_log_is_written_while_agent_runs(self):
         import threading, time as _t

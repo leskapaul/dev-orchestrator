@@ -18,6 +18,13 @@ stop when: review finds nothing actionable AND verify passes      → done
            an agent fails repeatedly                              → failed
 ```
 
+The full verification runs once per round, in the verify step. Builders are told to run only
+the tests and checks relevant to what they changed, and not the whole verify command (or the
+code-standards gate) over and over: that duplicated the verify step and made long suites hit
+`agent_timeout_minutes`. Whatever fails comes back to them in the next round. In the `auto`
+round where the builder first sets up the verify command, it must still get that command
+working.
+
 Everything the orchestrator keeps in your project (the git repo's working folder, or a
 subfolder of it) lives in **one `orchestrator/` folder**, so it never mixes with the
 project's own files, such as an existing `SPECIFICATION.md`:
@@ -249,7 +256,7 @@ failure. Check `orchestrator/local/logs/` for the real text and add a pattern to
 | `verify_cmd` | `"auto"` | see "The verify command" |
 | `fail_on_zero_tests` | true | exit 0 with zero tests run counts as a fail |
 | `max_rounds` | 6 | hard budget cap |
-| `agent_timeout_minutes` | 60 | per agent call |
+| `agent_timeout_minutes` | 60 | per agent call; a timed-out call counts as a failure, and the retry is told to avoid long full-suite runs |
 | `agent_poll_seconds` | 30 | during an agent call, how often email replies and digests are checked |
 | `max_agent_failures` | 2 | consecutive non-limit failures before giving up a phase |
 | `fallback_on_limit` | true | borrow the other agent when one is limited |

@@ -1,7 +1,7 @@
 You are the BUILDER in an autonomous build -> verify -> adversarial review -> fix loop. This is round {{round}}. No human is watching, so don't ask for confirmation; work until you're done.
 
 1. Read orchestrator/SPEC.md carefully, including its verification criteria.
-2. Implement the spec in this repository. Write the tests or checks the verification criteria call for, and run them.
+2. Implement the spec in this repository. Write the tests or checks the verification criteria call for. Run the tests and checks relevant to what you changed (new or affected test files, typecheck, linters). Don't run the whole verification command more than once: the orchestrator runs it (and the code-standards gate, if enforced) as soon as you finish, and its output comes back to you in the next round. Finish and report rather than waiting on long full-suite runs.
 3. Keep orchestrator/STATUS.md up to date as the shared task board: tasks, state (todo/doing/done/blocked), and the latest test results.
 4. Ambiguity: if a decision is genuinely ambiguous (several reasonable options with materially different outcomes, and orchestrator/SPEC.md doesn't settle it), DON'T stop. Pick the most conservative, easily reversible option, note the assumption in orchestrator/STATUS.md, and add a question to your report (below). Continue with everything else.
 5. Don't edit orchestrator/QUESTIONS.md or anything under orchestrator/local/ except the report file below.

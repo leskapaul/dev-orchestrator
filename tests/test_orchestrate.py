@@ -243,6 +243,7 @@ class TestAutoVerify(Base):
         self.assertEqual(st["verify_cmd"], UNITTEST)
         self.assertIn("ignored builder's attempt", json.dumps(st["history"]))
         self.assertIn("It is fixed", self.prompts("A"))
+        self.assertIn("run the relevant subset instead", self.prompts("A"))
 
     def test_zero_tests_is_a_failure(self):
         # Python 3.12+ unittest exits 5 when no tests ran; map that to 0 to stand in for
@@ -366,6 +367,17 @@ class TestGuardrails(Base):
         hist = json.dumps(st["history"])
         self.assertIn("note to quote glob paths", hist)
         self.assertNotIn("review instead", hist)
+
+    def test_builder_told_to_run_only_targeted_checks(self):
+        self.plan("A", [OK_BUILD, OK_BUILD])
+        self.plan("B", [{"report": {"summary": "bug", "findings": [finding("off by one")]}}, CLEAN])
+        self.run_it()
+        calls = self.prompts("A").split("=====CALL ")[1:]
+        self.assertEqual(len(calls), 2)  # implement, then fix
+        for call in calls:
+            self.assertIn("relevant to what you changed", call)
+            self.assertIn("Don't run the whole verification command more than once", call)
+        self.assertNotIn("ran out of time", self.prompts("A"))
 
     def test_directive_in_every_prompt(self):
         self.plan("A", [OK_BUILD])

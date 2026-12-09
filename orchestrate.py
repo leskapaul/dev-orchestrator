@@ -578,8 +578,10 @@ def standards_block(proj, role, kind=None):
                 f"configs ({PROTECTED_CONFIGS}), don't hand-edit `.standards/baseline.json`, and "
                 "don't run `standards baseline` to make verification pass. If a rule or config "
                 "change is genuinely required, request it under \"approvals\" instead. Fix "
-                "formatting drift with `npm run format`, and run `npx standards check --update` "
-                "before finishing so any debt you removed tightens `.standards/baseline.json`.")
+                "formatting drift with `npm run format`. The orchestrator runs the gate itself "
+                "after the tests, so run `npx standards check --update` just once, before "
+                "finishing (it runs the same checks and tightens `.standards/baseline.json` for "
+                "any debt you removed), not after every change.")
     if state == "adopted" and role == "reviewer":
         return ("CODE STANDARDS CHECK: inspect `git diff` for changes to `.standards/**` and to the "
                 f"lint/quality configs ({PROTECTED_CONFIGS}). Downward tightening of "
@@ -823,7 +825,7 @@ def run_agent(proj, agent_name, prompt, label, role="builder"):
                 left = timeout - (now() - started)
                 if left <= 0:
                     kill_group(proc)
-                    lf.write("\n[orchestrator] TIMEOUT\n")
+                    lf.write(f"\n{TIMEOUT_MARK}\n")
                     code = -9
                     break
                 try:
@@ -877,12 +879,19 @@ QUOTE_NOTE = ("NOTE: your previous attempt at this task ended because a terminal
               "`git diff main...HEAD -- 'src/app/[id]/page.tsx'`.\n\n")
 
 
+TIMEOUT_MARK = "[orchestrator] TIMEOUT"
+TIMEOUT_NOTE = ("NOTE: your previous attempt at this task was stopped because it ran out of time, "
+                "most likely while waiting on long commands such as the full test suite. Run only "
+                "the tests and checks relevant to what you change; the orchestrator runs the full "
+                "verification itself when you finish. Report before you run out of time.\n\n")
+
+
 def call_role(proj, role, prompt, label, report_path):
     """Run the agent for a role, handling limits, auth failures and retries.
     Returns (report_dict_or_None, output)."""
     failures = 0
     override = None  # set when the usual agent keeps failing a review
-    quote_note_for = None  # agent that was refused a command and is retrying with QUOTE_NOTE
+    notes = {}  # agent -> notes prepended to its later attempts (QUOTE_NOTE, TIMEOUT_NOTE)
     while True:
         agent = pick_agent(proj, role)
         if override and proj.state["limited_until"].get(override, 0) <= now():
@@ -898,7 +907,7 @@ def call_role(proj, role, prompt, label, report_path):
             report_path.unlink()
         proj.state["status"] = "running"
         proj.save()
-        sent = QUOTE_NOTE + prompt if agent == quote_note_for else prompt
+        sent = "".join(notes.get(agent, [])) + prompt
         output, code, kind = run_agent(proj, agent, sent, label, role)
         if kind == "limit":
             retry = limit_reset_time(output) or now() + proj.cfg["limit_retry_minutes"] * 60
@@ -936,15 +945,21 @@ def call_role(proj, role, prompt, label, report_path):
         if kind is None and report is not None:
             return report, output
         failures += 1
+        timed_out = code == -9 and TIMEOUT_MARK in output
         if "cannot prompt for" in output:
             why = "it tried a command it isn't allowed to run headless"
+        elif timed_out:
+            why = f"timed out after {proj.cfg['agent_timeout_minutes']} min"
         else:
             why = f"exit {code}" if kind == "error" else "no report produced"
         proj.event(f"{agent} {label} failed ({why}), attempt {failures}")
-        if role == "reviewer" and "cannot prompt for" in output and quote_note_for is None:
+        if timed_out and TIMEOUT_NOTE not in notes.get(agent, []):
+            notes.setdefault(agent, []).append(TIMEOUT_NOTE)
+        if role == "reviewer" and "cannot prompt for" in output and not any(
+                QUOTE_NOTE in n for n in notes.values()):
             # Usually an allowed command refused for unquoted glob characters in a path:
             # retry once with a reminder before counting towards a handover.
-            quote_note_for = agent
+            notes.setdefault(agent, []).append(QUOTE_NOTE)
             proj.event(f"retrying {agent} {label} once with a note to quote glob paths")
             continue
         if failures >= proj.cfg["max_agent_failures"]:
@@ -1095,7 +1110,8 @@ def verify_block(proj, role):
         if cmd:
             return (f"VERIFY COMMAND: the orchestrator decides pass/fail by running `{cmd}` from "
                     "the repo root. Make sure your tests are picked up by exactly this command. "
-                    "It is fixed; don't propose a different one.")
+                    "It is fixed; don't propose a different one. You don't need to run it "
+                    "yourself; run the relevant subset instead.")
         return ""
     if is_auto(proj) and not frozen:
         shown = f"`{cmd}`" if cmd else "NOTHING (the builder did not propose one)"

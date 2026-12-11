@@ -85,6 +85,30 @@ class TestReviewContextEdges(Base):
         self.assertIn("Which colour?", block)
         self.assertIn("ANSWER: Ultramarine", block)
 
+    def test_reset_archives_the_previous_run_and_its_questions(self):
+        self.plan("A", [OK_BUILD])
+        self.plan("B", [CLEAN])
+        self.run_it()
+        p = o.Project(self.root)
+        o.add_questions(p, ["Old question?"], "review")
+        qs = o.load_questions(p)
+        qs[0].update(status="applied", answer="old answer")
+        o.write_questions(p, qs)
+        self.commit_all()
+        local = self.root / "orchestrator" / "local"
+        self.assertTrue((local / "out" / "review-r01.json").exists())
+        (self.root / ".fake" / "A.n").unlink()
+        (self.root / ".fake" / "B.n").unlink()
+        self.plan("A", [{**OK_BUILD, "write": {"app.py": "print(5)\n"}}])
+        o.cmd_run(type("A", (), {"project": str(self.root), "reset": True}))
+        archived = list((local / "previous").glob("*/out/review-r01.json"))
+        self.assertEqual(len(archived), 1)
+        st = json.loads((local / "state.json").read_text())
+        self.assertEqual((st["status"], st["first_qid"]), ("done", 2))
+        new_review = calls(self.prompts("B"))[-1]
+        self.assertNotIn("Old question?", new_review)
+        self.assertNotIn("old answer", o.changes_block(o.Project(self.root)))
+
     def test_base_commit_recovery_uses_the_current_run(self):
         (self.root / "old.txt").write_text("old run\n")
         subprocess.run(["git", "add", "-A"], cwd=self.root, check=True)

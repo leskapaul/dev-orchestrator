@@ -1456,7 +1456,9 @@ def previous_findings(proj, review_round):
 
 
 def decisions_text(proj):
-    done = [q for q in load_questions(proj) if q["status"] in ("answered", "applied")]
+    first = proj.state.get("first_qid", 1)
+    done = [q for q in load_questions(proj)
+            if q["status"] in ("answered", "applied") and q["id"] >= first]
     return "\n".join(f"- Q{q['id']}: {q['question'][:300]}\n  ANSWER: {q['answer'][:300]}"
                      for q in done)
 
@@ -1592,6 +1594,8 @@ def run_loop(proj):
     if s["status"] == "new":
         s["status"] = "running"
         s["base_commit"] = head_commit(proj.root)
+        # QUESTIONS.md is committed and outlives runs; this run's questions start here
+        s["first_qid"] = max([q["id"] for q in load_questions(proj)] + [0]) + 1
         proj.event("started")
         notify(proj, "started", f"Orchestrator started on {proj.root}.")
     elif s["status"] == "failed":
@@ -1764,6 +1768,17 @@ def uncommitted_changes(root):
     return [l for l in git(root, "status", "--porcelain").stdout.splitlines() if l.strip()]
 
 
+def archive_run(proj):
+    """Move the previous run's state, reports and logs aside (into local/previous/<time>/), so a
+    new run never reads them by mistake: reports are looked up by round number."""
+    dest = proj.sd / "previous" / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest.mkdir(parents=True, exist_ok=True)
+    for path in (proj.state_path, proj.out, proj.logs, proj.sd / "outbox.log"):
+        if path.exists():
+            shutil.move(str(path), str(dest / path.name))
+    log(f"previous run moved to {proj.rel(dest)}")
+
+
 def cmd_run(args):
     load_secrets()
     proj = Project(args.project)
@@ -1773,7 +1788,7 @@ def cmd_run(args):
                 f"into {ORCH_DIR}/ and orchestrator.json to {ORCH_DIR}/config.json)") if old else ""
         sys.exit(f"no {ORCH_DIR}/SPEC.md in {proj.root}; run `init` first{hint}")
     if args.reset and proj.state_path.exists():
-        proj.state_path.unlink()
+        archive_run(proj)
         proj = Project(args.project)
     if not in_git_repo(proj.root):
         sys.exit(f"{proj.root} is not a git repository; the orchestrator commits each step so "

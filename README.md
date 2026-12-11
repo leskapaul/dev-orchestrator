@@ -116,7 +116,10 @@ tail -f "$(ls -t ~/dev/myproject/orchestrator/local/logs/*.log | head -1)"   # l
 ```
 
 It is resumable: Ctrl-C, a crash or a reboot leaves `state.json` at the current phase, and
-`run` picks up from there. `run --reset` starts over.
+`run` picks up from there. `run --reset` starts over, e.g. for the next iteration with a new
+`orchestrator/SPEC.md`: the previous run's state, reports and logs move to
+`orchestrator/local/previous/<time>/`, so the new run can't mistake them for its own. Earlier
+answers in `QUESTIONS.md` aren't treated as decisions for the new run.
 
 **Answering questions:** edit `orchestrator/QUESTIONS.md` while it runs, or after it finishes. With
 `wait_for_answers_hours` (default 24) it keeps polling after it finishes. Otherwise just

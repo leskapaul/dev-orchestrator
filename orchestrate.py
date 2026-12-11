@@ -57,6 +57,16 @@ DEFAULT_CONFIG = {
             "review_cmd": ["agy", "--mode", "plan", "--settings", "{review_settings}",
                            "-p", "{prompt}"],
         },
+        # agy running a Claude model: Google meters its Claude models separately from Gemini,
+        # so this is real extra capacity when `claude` or `agy` (Gemini) is rate-limited.
+        "agy-claude": {
+            "cmd": ["agy", "--model", "claude-opus-5-5-high", "--dangerously-skip-permissions",
+                    "-p", "{prompt}"],
+            "review_cmd": ["agy", "--model", "claude-opus-5-5-high", "--mode", "plan",
+                           "--settings", "{review_settings}", "-p", "{prompt}"],
+        },
+        # Any agent may also have "fix_cmd": used instead of "cmd" for fix passes, e.g. the
+        # same CLI with a lighter --model, since fixes are narrower than the implement pass.
     },
     # terminal commands a read-only reviewer may run (prefix match; the verify command is
     # added automatically). Used by agents whose review_cmd has {review_settings}.
@@ -81,6 +91,16 @@ DEFAULT_CONFIG = {
     "protect_standards": "auto",
     "roles": {"builder": "claude", "reviewer": "agy"},
     "fallback_on_limit": True,
+    # who stands in, in order, while an agent is rate-limited (agents not listed: the other role's)
+    # "@other" is the other role's agent; [] means no stand-in. Agents whose CLI isn't
+    # installed are skipped.
+    "fallbacks": {"claude": ["agy-claude", "@other"], "agy": ["agy-claude", "@other"],
+                  "agy-claude": ["@other"]},
+    # review even when verify failed? false: go straight to a fix pass, review once it's green
+    "review_when_verify_fails": False,
+    # the review prompt includes the diff when it has at most this many lines
+    "review_diff_max_lines": 1500,
+    "review_diff_max_chars": 60000,  # ~15k tokens; also keeps the prompt within argv limits
     "verify_cmd": "auto",
     "fail_on_zero_tests": True,
     "verify_timeout_minutes": 30,
@@ -179,11 +199,15 @@ def child_env(proj, extra=None):
     return env
 
 
+TERMINAL_SLOT = "\x00TERMINAL\x00"  # filled per agent in run_agent; never occurs in file text
+
+
 def render(template_name, **vars_):
+    """One pass, so text substituted in (a diff, an answer) is never itself substituted."""
+    vars_.setdefault("terminal", TERMINAL_SLOT)
     text = (PROMPTS / template_name).read_text()
-    for k, v in vars_.items():
-        text = text.replace("{{" + k + "}}", str(v))
-    return text
+    return re.sub(r"\{\{(\w+)\}\}",
+                  lambda m: str(vars_[m.group(1)]) if m.group(1) in vars_ else m.group(0), text)
 
 
 REPAIRABLE = ("Expecting ',' delimiter", "Expecting ':' delimiter")
@@ -583,7 +607,10 @@ def standards_block(proj, role, kind=None):
                 "finishing (it runs the same checks and tightens `.standards/baseline.json` for "
                 "any debt you removed), not after every change.")
     if state == "adopted" and role == "reviewer":
-        return ("CODE STANDARDS CHECK: inspect `git diff` for changes to `.standards/**` and to the "
+        base = base_commit(proj) if hasattr(proj, "state") else None
+        rng = f"`git diff {base[:12]}`" if base else "`git diff`"
+        return (f"CODE STANDARDS CHECK: inspect the changes ({rng}, or WHAT CHANGED above) for "
+                "changes to `.standards/**` and to the "
                 f"lint/quality configs ({PROTECTED_CONFIGS}). Downward tightening of "
                 "`.standards/baseline.json` (from `standards check --update`) is expected and good. "
                 "Any baseline entry that grew or was newly added, and any rule or config weakening "
@@ -752,10 +779,26 @@ def ensure_claude_settings(proj):
     proj.state["deny_written"] = rules
 
 
-def agent_cmd(proj, agent_name, role):
+def light_fix_ok(proj):
+    """fix_cmd (a lighter model) is used only after a review, and not once the review repeats
+    an earlier finding: then the full model takes over."""
+    last = proj.state.get("last_review")
+    if not last:  # nothing reviewed yet: the implement pass may be far from done
+        return False
+
+    def titles(r):
+        return {re.sub(r"\W+", " ", str(f.get("title", "")).lower()).strip()
+                for f in previous_findings(proj, r)}
+    latest = titles(last["round"])
+    return not any(latest & titles(r) for r in range(1, last["round"]))
+
+
+def agent_cmd(proj, agent_name, role, label=None):
     spec = proj.cfg["agents"][agent_name]
     if role == "reviewer" and proj.cfg.get("readonly_reviewer") and spec.get("review_cmd"):
         return spec["review_cmd"]
+    if role == "builder" and label == "fix" and spec.get("fix_cmd") and light_fix_ok(proj):
+        return spec["fix_cmd"]
     return spec["cmd"]
 
 
@@ -797,8 +840,8 @@ def with_read_dirs(proj, agent_name, base):
 
 def run_agent(proj, agent_name, prompt, label, role="builder"):
     spec = proj.cfg["agents"][agent_name]
-    base = with_read_dirs(proj, agent_name, agent_cmd(proj, agent_name, role))
-    prompt = prompt.replace("{{terminal}}", terminal_text(proj, agent_name, role))
+    base = with_read_dirs(proj, agent_name, agent_cmd(proj, agent_name, role, label))
+    prompt = prompt.replace(TERMINAL_SLOT, terminal_text(proj, agent_name, role))
     settings = json.dumps({"permissions": {"allow": [f"command({c})" for c in review_allowed(proj)]}})
     cmd = [c.replace("{review_settings}", settings).replace("{prompt}", prompt) for c in base]
     use_stdin = not any("{prompt}" in c for c in base)
@@ -861,15 +904,29 @@ def kill_group(proc):
         proc.wait()
 
 
-def pick_agent(proj, role):
-    primary = proj.cfg["roles"][role]
+def agent_installed(proj, agent):
+    cmd = proj.cfg["agents"].get(agent, {}).get("cmd") or []
+    return bool(cmd) and shutil.which(cmd[0]) is not None
+
+
+def fallback_chain(proj, agent, role):
     other = proj.cfg["roles"]["reviewer" if role == "builder" else "builder"]
+    fb = proj.cfg.get("fallbacks") or {}
+    chain = [other if a == "@other" else a for a in (fb[agent] if agent in fb else ["@other"])]
+    return [a for a in dict.fromkeys(chain)
+            if a != agent and a in proj.cfg["agents"] and agent_installed(proj, a)]
+
+
+def pick_agent(proj, role, skip=()):
+    primary = proj.cfg["roles"][role]
     lim = proj.state.setdefault("limited_until", {})
     if lim.get(primary, 0) <= now():
         return primary
-    if proj.cfg.get("fallback_on_limit") and other != primary and lim.get(other, 0) <= now():
-        log(f"{primary} is rate-limited; using {other} as {role}")
-        return other
+    if proj.cfg.get("fallback_on_limit"):
+        for a in fallback_chain(proj, primary, role):
+            if a not in skip and lim.get(a, 0) <= now():
+                log(f"{primary} is rate-limited; using {a} as {role}")
+                return a
     return None
 
 
@@ -892,12 +949,20 @@ def call_role(proj, role, prompt, label, report_path):
     failures = 0
     override = None  # set when the usual agent keeps failing a review
     notes = {}  # agent -> notes prepended to its later attempts (QUOTE_NOTE, TIMEOUT_NOTE)
+    dropped = set()  # stand-ins that failed this call repeatedly
+    primary = proj.cfg["roles"][role]
+    lim = proj.state.setdefault("limited_until", {})
     while True:
-        agent = pick_agent(proj, role)
-        if override and proj.state["limited_until"].get(override, 0) <= now():
+        agent = pick_agent(proj, role, dropped)
+        if override and lim.get(override, 0) <= now():
             agent = override
         if agent is None:
-            until = min(proj.state["limited_until"].values())
+            waiting = [primary] + (fallback_chain(proj, primary, role)
+                                   if proj.cfg.get("fallback_on_limit") else [])
+            future = [lim[a] for a in waiting if a not in dropped and lim.get(a, 0) > now()]
+            if not future:  # only an expired or dropped agent left: try again at once
+                continue
+            until = min(future)
             proj.state["status"] = "paused_limit"
             proj.save()
             log(f"all usable agents limited; sleeping until {ts(until)}")
@@ -913,14 +978,16 @@ def call_role(proj, role, prompt, label, report_path):
             retry = limit_reset_time(output) or now() + proj.cfg["limit_retry_minutes"] * 60
             first = proj.state["limited_until"].get(agent, 0) <= now() - 1
             proj.state["limited_until"][agent] = retry
+            stand_in = pick_agent(proj, role, dropped | {agent})
             proj.event(f"{agent} hit a usage limit during {label}; retry after {ts(retry)}")
             if first:
                 notify(proj, f"{agent} hit a usage limit",
                        f"{agent} reported a usage/rate limit during {label} (round "
                        f"{proj.state['round']}). Will retry at {ts(retry)}, then every "
-                       f"{proj.cfg['limit_retry_minutes']} min"
-                       f"{' and fall back to the other agent meanwhile' if proj.cfg.get('fallback_on_limit') else ''}."
-                       f"\n\nLast output:\n{output[-1500:]}")
+                       f"{proj.cfg['limit_retry_minutes']} min. "
+                       + (f"Meanwhile {stand_in} takes over as {role}." if stand_in else
+                          "No other agent is available, so the run pauses until then.")
+                       + f"\n\nLast output:\n{output[-1500:]}")
             continue
         if kind == "auth":
             proj.state["status"] = "paused_auth"
@@ -963,7 +1030,14 @@ def call_role(proj, role, prompt, label, report_path):
             proj.event(f"retrying {agent} {label} once with a note to quote glob paths")
             continue
         if failures >= proj.cfg["max_agent_failures"]:
-            other = next((a for a in proj.cfg["roles"].values() if a != agent), None)
+            if agent not in (primary, override) and not (role == "builder" and kind is None):
+                dropped.add(agent)
+                failures = 0
+                proj.event(f"stand-in {agent} failed {label} repeatedly; trying the next agent")
+                continue
+            choices = [a for a in fallback_chain(proj, agent, role) if a not in dropped]
+            free = [a for a in choices if lim.get(a, 0) <= now()]
+            other = (free or choices or [None])[0]
             if role == "reviewer" and other and override is None:
                 override, failures = other, 0
                 proj.event(f"{agent} failed the review repeatedly; asking {other} to review instead")
@@ -1059,9 +1133,9 @@ def run_verify(proj):
 
 
 def git_commit(proj, message):
-    if not proj.cfg.get("git_commit") or not (proj.root / ".git").exists():
+    if not proj.cfg.get("git_commit") or not in_git_repo(proj.root):
         return
-    subprocess.run(["git", "add", "-A"], cwd=proj.root, capture_output=True)
+    subprocess.run(["git", "add", "-A", "--", "."], cwd=proj.root, capture_output=True)
     r = subprocess.run(["git", "commit", "-q", "-m", message, "--no-verify"],
                        cwd=proj.root, capture_output=True, text=True)
     if r.returncode == 0:
@@ -1097,8 +1171,13 @@ def verify_block(proj, role):
     cmd, frozen = verify_cmd(proj), proj.state.get("verify_frozen")
     if role == "builder":
         if is_auto(proj) and not frozen:
-            cur = (f"\nCurrently proposed: `{cmd}`. Keep it unless the review says it is "
-                   "inadequate.") if cmd else ""
+            if cmd and proj.state.get("verify_passed") is False:
+                cur = (f"\nCurrently proposed: `{cmd}`. It FAILED last round (see the verify "
+                       "output): keep it if the failures are in the code, or propose a "
+                       "corrected command if the command itself is wrong.")
+            else:
+                cur = (f"\nCurrently proposed: `{cmd}`. Keep it unless the review says it is "
+                       "inadequate.") if cmd else ""
             return ("VERIFY COMMAND: the orchestrator decides pass/fail by running ONE shell "
                     "command that you choose. Set up the tests/checks so that a single "
                     "non-interactive command, run from the repo root, exits 0 only when every "
@@ -1133,8 +1212,19 @@ def phase_build(proj, kind):
     answered = answered_unapplied(proj)
     prev_review = proj.out / f"review-r{r - 1:02d}.json"
     prev_verify = proj.out / f"verify-r{r - 1:02d}.txt"
+    last = proj.state.get("last_review")
+    if prev_review.exists():
+        review_ref = proj.rel(prev_review)
+    elif kind == "fix" and proj.state.get("verify_passed") is False:
+        older = proj.out / f"review-r{last['round']:02d}.json" if last else None
+        review_ref = ("(none: verification failed last round, so there was no review; fix the "
+                      "failures first" + (f". The latest review is `{proj.rel(older)}` from round "
+                                          f"{last['round']}: finish any of its findings that are "
+                                          "still open)" if older and older.exists() else ")"))
+    else:
+        review_ref = "(none)"
     prompt = render(f"{kind}.md", round=r, report_path=proj.rel(report_path),
-                    review_path=proj.rel(prev_review) if prev_review.exists() else "(none)",
+                    review_path=review_ref,
                     verify_path=proj.rel(prev_verify) if prev_verify.exists() else "(none)",
                     answers=answers_block(answered), verify_block=verify_block(proj, "builder"),
                     standards_block=standards_block(proj, "builder", kind),
@@ -1329,6 +1419,114 @@ def check_mail(proj, force=False):
     proj.save()
 
 
+def tree_fingerprint(proj):
+    """Changes whenever the project's files do, committed or not."""
+    paths = ["--", ".", f":(exclude){ORCH_DIR}"]
+    parts = [head_commit(proj.root) or "", git(proj.root, "diff", "HEAD", *paths).stdout,
+             git(proj.root, "ls-files", "--others", "--exclude-standard", *paths).stdout]
+    return sha("\0".join(parts))
+
+
+def head_commit(root):
+    r = git(root, "rev-parse", "HEAD")
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def base_commit(proj):
+    """The commit the run started from (recorded at start; for older runs, the parent of the
+    first round-1 commit)."""
+    if proj.state.get("base_commit"):
+        return proj.state["base_commit"]
+    log_ = git(proj.root, "log", "--format=%H %s").stdout.splitlines()
+    first = [l.split(" ", 1)[0] for l in log_ if l.endswith(" orchestrator: round 1 implement")]
+    if first:
+        r = git(proj.root, "rev-parse", "--verify", "-q", first[0] + "^")
+        if r.returncode == 0:
+            proj.state["base_commit"] = r.stdout.strip()
+    return proj.state.get("base_commit")
+
+
+def previous_findings(proj, review_round):
+    path = proj.out / f"review-r{review_round:02d}.json"
+    try:
+        found = loads_lenient(path.read_text()).get("findings") or []
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return []
+    return [f for f in found if isinstance(f, dict) and not f.get("ambiguous")]
+
+
+def decisions_text(proj):
+    done = [q for q in load_questions(proj) if q["status"] in ("answered", "applied")]
+    return "\n".join(f"- Q{q['id']}: {q['question'][:300]}\n  ANSWER: {q['answer'][:300]}"
+                     for q in done)
+
+
+def builder_summaries(proj, after_round):
+    out = []
+    for r in range(after_round + 1, proj.state["round"] + 1):
+        for kind in ("implement", "fix"):
+            path = proj.out / f"{kind}-r{r:02d}.json"
+            try:
+                summary = loads_lenient(path.read_text()).get("summary")
+            except (OSError, json.JSONDecodeError, AttributeError):
+                continue
+            if summary:
+                out.append(f"- round {r} {kind}: {str(summary)[:600]}")
+    return "\n".join(out)
+
+
+def changes_block(proj):
+    """What the reviewer needs to know about what changed, so it doesn't have to dig for it
+    (a Claude reviewer has no terminal at all)."""
+    root, base = proj.root, base_commit(proj)
+    decisions = decisions_text(proj)
+    decided = (f"\n\nDecisions the human made (they override the spec where they "
+               f"conflict):\n{decisions}") if decisions else ""
+    if not base:
+        return ("WHAT CHANGED: unknown (no starting commit recorded). Review the repository "
+                "against orchestrator/SPEC.md as a whole." + decided)
+    paths = ["--", ".", f":(exclude){ORCH_DIR}"]
+    stat = git(root, "diff", "--relative", "--stat=150", base, *paths).stdout.strip() or "(none)"
+    new = git(root, "ls-files", "--others", "--exclude-standard", *paths).stdout.split()
+    if new:
+        stat += ("\nNew files not committed yet, so not in any diff below; read them: "
+                 + ", ".join(new[:50]))
+    last = proj.state.get("last_review") if proj.cfg.get("git_commit") else None
+    focused = bool(last and last.get("commit"))
+    since = last["commit"] if focused else base
+    diff = git(root, "diff", "--relative", since, *paths).stdout
+    n = diff.count("\n")
+    max_lines = int(proj.cfg.get("review_diff_max_lines") or 0)
+    max_chars = int(proj.cfg.get("review_diff_max_chars") or 0)
+    if not diff.strip():
+        shown = "(no changes in this range)"
+    elif n <= max_lines and len(diff) <= max_chars:
+        shown = f"<<<DIFF\n{diff.rstrip()}\nDIFF>>>"
+    else:
+        shown = (f"(the diff is {n} lines / {len(diff)} characters, too long to include; "
+                 "read the changed files listed above)")
+    if not focused:
+        return (f"WHAT CHANGED: the run started from commit {base[:12]}. Files changed since "
+                f"then:\n{stat}\n\nThe diff since {base[:12]}:\n{shown}\n\nReview these "
+                "changes against orchestrator/SPEC.md. Read any other code you need to judge "
+                "them." + decided)
+    prev = previous_findings(proj, last["round"])
+    listed = "\n".join(f"- {f.get('title')}: {f.get('detail', '')}" for f in prev) or "- (none)"
+    said = builder_summaries(proj, last["round"])
+    said = f"\n\nWhat the builder reported since then:\n{said}" if said else ""
+    return (f"FOLLOW-UP REVIEW: round {last['round']} was reviewed at commit {since[:12]}. Its "
+            f"actionable findings were:\n{listed}{said}\n\nThe diff since that review:\n"
+            f"{shown}\n\nFiles changed over the whole run (since {base[:12]}):\n{stat}"
+            f"{decided}\n\nFocus on: (1) whether each finding above is resolved; report any "
+            "that is not, with the same title. If the builder rejected one with a reason (see "
+            "its report above and orchestrator/STATUS.md), judge the reason and drop the "
+            "finding if it convinces you. (2) Whether the human's decisions are applied. (3) "
+            "Bugs, regressions and spec problems in the diff above, including callers, "
+            "consumers and tests affected by any interface or behaviour change in it. The "
+            "earlier review covered the rest; still report anything you're confident is a "
+            "serious problem.")
+
+
 def phase_review(proj):
     r = proj.state["round"]
     report_path = proj.out / f"review-r{r:02d}.json"
@@ -1336,10 +1534,11 @@ def phase_review(proj):
     prompt = render("review.md", round=r, report_path=proj.rel(report_path),
                     verify_path=proj.rel(verify_path), verify_block=verify_block(proj, "reviewer"),
                     standards_block=standards_block(proj, "reviewer"),
-                    directive=proj.cfg.get("directive") or "")
+                    changes=changes_block(proj), directive=proj.cfg.get("directive") or "")
     report, _ = call_role(proj, "reviewer", prompt, "review", report_path)
     if report is None:
         return None
+    proj.state["last_review"] = {"round": r, "commit": head_commit(proj.root)}
     findings = report.get("findings") or []
     if is_auto(proj) and not proj.state.get("verify_frozen"):
         cmd = verify_cmd(proj)
@@ -1356,6 +1555,7 @@ def phase_review(proj):
                              "detail": "No verify command has been accepted yet. "
                                        + ("Builder proposed none: propose one."
                                           if not cmd else f"Reviewer did not accept `{cmd}`.")})
+            report_path.write_text(json.dumps({**report, "findings": findings}, indent=2))
     ambiguous = [f for f in findings if f.get("ambiguous")]
     actionable = [f for f in findings if not f.get("ambiguous")]
     added = add_questions(proj, [
@@ -1391,6 +1591,7 @@ def run_loop(proj):
     s = proj.state
     if s["status"] == "new":
         s["status"] = "running"
+        s["base_commit"] = head_commit(proj.root)
         proj.event("started")
         notify(proj, "started", f"Orchestrator started on {proj.root}.")
     elif s["status"] == "failed":
@@ -1431,6 +1632,22 @@ def run_loop(proj):
             s["verify_passed"] = passed
             proj.event(f"verify: {'no command' if passed is None else ('PASS' if passed else 'FAIL')}")
             s["phase"] = "review"
+            tree = tree_fingerprint(proj)
+            unchanged = passed is False and s.get("failed_tree") == tree
+            s["failed_tree"] = tree if passed is False else None
+            if passed is False and not proj.cfg.get("review_when_verify_fails"):
+                # the failures are the builder's next job; a review now mostly repeats them
+                if unchanged:
+                    finish(proj, "stalled", "verification keeps failing and the last fix pass "
+                                            "changed nothing")
+                    continue
+                if s["round"] >= proj.cfg["max_rounds"]:
+                    finish(proj, "capped", f"hit max_rounds={proj.cfg['max_rounds']} with "
+                                           "verification still failing")
+                    continue
+                s["round"] += 1
+                s["phase"] = "fix"
+                proj.event("verify failed; skipping the review, straight to a fix pass")
         elif phase == "review":
             actionable = phase_review(proj)
             if actionable is None:
@@ -1519,7 +1736,8 @@ LOCAL_ONLY = [STATE_DIR + "/", ".claude/settings.local.json"]
 
 
 def git(root, *args):
-    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True,
+                          errors="replace")
 
 
 def in_git_repo(root):

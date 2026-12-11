@@ -78,7 +78,8 @@ class TestLoop(Base):
         self.assertIn("done: converged", self.outbox())
 
     def test_verify_failure_blocks_done(self):
-        self.config({"verify_cmd": "test -f passed.flag"})
+        # reviewed even when verify fails, so a clean review must not finish the run
+        self.config({"verify_cmd": "test -f passed.flag", "review_when_verify_fails": True})
         self.plan("A", [OK_BUILD, {**OK_BUILD, "write": {"passed.flag": "1"}}])
         self.plan("B", [CLEAN, CLEAN])
         st = self.run_it()
@@ -316,7 +317,8 @@ class TestGuardrails(Base):
 
     def test_reviewer_allowlist_includes_verify_and_is_in_prompt(self):
         self.config({**json.loads((self.root / "orchestrator" / "config.json").read_text()),
-                     "verify_cmd": "python3 -m unittest discover && echo ok", "fail_on_zero_tests": False})
+                     "verify_cmd": "python3 -m unittest discover && echo ok", "fail_on_zero_tests": False,
+                     "review_when_verify_fails": True})  # no tests here, so verify fails
         self.plan("A", [OK_BUILD])
         self.plan("B", [CLEAN])
         self.run_it()

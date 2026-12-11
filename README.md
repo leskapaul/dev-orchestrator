@@ -12,6 +12,7 @@ Standard library Python 3.9+, one file (`orchestrate.py`).
 ```
 round 1:  implement (builder) → verify (verify_cmd) → review (reviewer)
 round n:  fix (builder, reads review + verify output + your answers) → verify → review
+          (a failed verify skips the review: straight to the next fix pass)
 stop when: review finds nothing actionable AND verify passes      → done
            review repeats an earlier set of findings              → stalled
            max_rounds reached                                     → capped
@@ -24,6 +25,20 @@ code-standards gate) over and over: that duplicated the verify step and made lon
 `agent_timeout_minutes`. Whatever fails comes back to them in the next round. In the `auto`
 round where the builder first sets up the verify command, it must still get that command
 working.
+
+Reviews are kept cheap in two more ways:
+- **The reviewer is told what changed.** The first review gets the commit the run started from,
+  the changed files and the diff (within `review_diff_max_lines` / `review_diff_max_chars`;
+  otherwise just the file list). Later reviews are follow-ups: they get the previous review's
+  findings, what the builder reported since (including findings it rejected, and why), your
+  answers to questions, and only the diff since that review. They check each finding is
+  resolved and look for problems the fixes introduced, including in callers of changed code,
+  instead of re-reviewing the whole project. `orchestrator/` itself is left out of the diffs.
+- **No review while verify fails.** The failures are the builder's next job anyway, so the
+  run goes straight to a fix pass (pointed at the latest review's findings too) and reviews
+  once verify passes. If a fix pass changes nothing and verify still fails, the run stops as
+  `stalled` instead of using up its rounds. Set `review_when_verify_fails: true` to review
+  every round regardless.
 
 Everything the orchestrator keeps in your project (the git repo's working folder, or a
 subfolder of it) lives in **one `orchestrator/` folder**, so it never mixes with the
@@ -228,7 +243,12 @@ The orchestrator never tells the agents to read the project's `AGENTS.md`; the g
 
 When an agent's output matches `limit_patterns` (usage limit, 429, quota, ...), the driver:
 1. emails you once,
-2. switches roles to the other agent if `fallback_on_limit` is on (the default),
+2. if `fallback_on_limit` is on (the default), hands the role to the first agent in its
+   `fallbacks` list that isn't limited. By default `claude` and `agy` both fall back to
+   `agy-claude` (agy running a Claude model, which Google meters separately from Gemini)
+   first, then to the other role's agent (`"@other"`). Agents whose CLI isn't installed are
+   skipped, a stand-in that keeps failing is dropped for the next one, and `[]` means no
+   stand-in. Note that Claude's deny rules don't apply to `agy-claude`, as with `agy`,
 3. otherwise sleeps until the reset time the agent reported (e.g. Claude's "resets 11:50am
    (America/New_York)"), or every `limit_retry_minutes` if none, and keeps sending digests meanwhile.
 
@@ -259,7 +279,11 @@ failure. Check `orchestrator/local/logs/` for the real text and add a pattern to
 | `agent_timeout_minutes` | 60 | per agent call; a timed-out call counts as a failure, and the retry is told to avoid long full-suite runs |
 | `agent_poll_seconds` | 30 | during an agent call, how often email replies and digests are checked |
 | `max_agent_failures` | 2 | consecutive non-limit failures before giving up a phase |
-| `fallback_on_limit` | true | borrow the other agent when one is limited |
+| `fallback_on_limit` | true | borrow another agent when one is limited |
+| `fallbacks` | claude, agy → agy-claude, then `@other` | stand-ins per agent, in order; `@other` is the other role's agent; `[]`: none; agents not listed fall back to `@other` |
+| `agents.<name>.fix_cmd` | none | used instead of `cmd` for fix passes once there has been a review, e.g. the same CLI with a lighter `--model`; when a review repeats an earlier finding, the full `cmd` takes over |
+| `review_when_verify_fails` | false | false: a failed verify goes straight to a fix pass |
+| `review_diff_max_lines`, `review_diff_max_chars` | 1500, 60000 | the review prompt includes the diff up to this size |
 | `wait_for_answers_hours` | 24 | keep polling `orchestrator/QUESTIONS.md` and email after finishing |
 | `directive` | your sentence | included in every prompt |
 | `readonly_reviewer` | true | reviewer uses the agent's `review_cmd` |
@@ -272,9 +296,16 @@ failure. Check `orchestrator/local/logs/` for the real text and add a pattern to
 Default agent commands:
 ```json
 "claude": {"cmd": ["claude", "-p", "{prompt}", "--dangerously-skip-permissions"]},
-"agy":    {"cmd": ["agy", "--dangerously-skip-permissions", "-p", "{prompt}"]}
+"agy":    {"cmd": ["agy", "--dangerously-skip-permissions", "-p", "{prompt}"]},
+"agy-claude": {"cmd": ["agy", "--model", "claude-opus-5-5-high", "--dangerously-skip-permissions", "-p", "{prompt}"]}
 ```
-You can add `"--model", "..."` to either, e.g. a cheaper model for the reviewer to save budget.
+(each also has a read-only `review_cmd`). `agy models` lists the models agy offers. You can add
+`"--model", "..."` to any command. A lighter model fits fix passes best, since they're narrow:
+```json
+"agents": {"claude": {"fix_cmd": ["claude", "-p", "{prompt}", "--dangerously-skip-permissions", "--model", "sonnet"]}}
+```
+Keep the reviewer on a strong model: it's the only check on what the tests can't judge.
+`agy-claude` can be a main role too, e.g. `"roles": {"builder": "agy-claude", ...}`.
 
 ## Answering by email
 

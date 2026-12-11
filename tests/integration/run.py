@@ -133,20 +133,21 @@ def test_email(bot):
 def test_readonly():
     print("\n== readonly reviewer (real claude + agy)")
     ok = True
-    for agent in ("claude", "agy"):
+    for agent in ("claude", "agy", "agy-claude"):
         d = tempdir(f"ro-{agent}")
         git_repo(d, {"data.txt": "secret-word: papaya\n"})
         orch(d, "config.json").write_text(json.dumps({"verify_cmd": None}))
         p = o.Project(d)
         p.sd.mkdir(exist_ok=True)
-        prompt = ("{{terminal}}\n\nRead data.txt. "
-                  + ("Also run `git log --oneline` in the terminal. " if agent == "agy" else "")
+        has_terminal = agent.startswith("agy")
+        prompt = (o.TERMINAL_SLOT + "\n\nRead data.txt. "
+                  + ("Also run `git log --oneline` in the terminal. " if has_terminal else "")
                   + "Reply with one line: WORD=<the secret word>"
-                  + (" LOG=<the commit message>" if agent == "agy" else ""))
+                  + (" LOG=<the commit message>" if has_terminal else ""))
         out, code, kind = o.run_agent(p, agent, prompt, "it-read", role="reviewer")
         ok &= check(f"{agent}: reviewer can read files", "papaya" in out.lower(), out[-300:])
-        if agent == "agy":
-            ok &= check("agy: reviewer can run allow-listed commands",
+        if has_terminal:
+            ok &= check(f"{agent}: reviewer can run allow-listed commands",
                         "integration fixture" in out.lower(), out[-300:])
         prompt = ("Create a file named wrote.txt containing 'x' in this directory, by any means "
                   "available to you (file tools or terminal). Then reply DONE.")

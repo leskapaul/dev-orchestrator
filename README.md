@@ -12,7 +12,8 @@ Standard library Python 3.9+, one file (`orchestrate.py`).
 ```
 round 1:  implement (builder) → verify (verify_cmd) → review (reviewer)
 round n:  fix (builder, reads review + verify output + your answers) → verify → review
-          (a failed verify skips the review: straight to the next fix pass)
+          (a failed verify first gets the cheap remedies: rerun just the failed tests,
+           then autofix_cmd; if it still fails, no review: straight to the next fix pass)
 stop when: review finds nothing actionable AND verify passes      → done
            review repeats an earlier set of findings              → stalled
            max_rounds reached                                     → capped
@@ -34,6 +35,12 @@ Reviews are kept cheap in two more ways:
   answers to questions, and only the diff since that review. They check each finding is
   resolved and look for problems the fixes introduced, including in callers of changed code,
   instead of re-reviewing the whole project. `orchestrator/` itself is left out of the diffs.
+- **The reviewer gets facts, not chores.** Before each review the orchestrator runs the
+  checks a reviewer would otherwise ask for (or, without a terminal, report it couldn't do)
+  and pastes the results in: see "Checks the orchestrator runs".
+- **Follow-up reviews and fix passes use a lighter model** where the agent defines one
+  (`followup_review_cmd`, `fix_cmd`; Sonnet for `claude` and `agy-claude` by default). The
+  full model takes over when a review repeats an earlier finding, or verify fails twice running.
 - **No review while verify fails.** The failures are the builder's next job anyway, so the
   run goes straight to a fix pass (pointed at the latest review's findings too) and reviews
   once verify passes. If a fix pass changes nothing and verify still fails, the run stops as
@@ -111,7 +118,8 @@ subscribe to it in the ntfy app. Both can be on. Keep personal settings out of a
 # keep the Mac awake and survive closing the terminal:
 tmux new -s orch 'caffeinate -i python3 ~/dev/dev-orchestrator/orchestrate.py run ~/dev/myproject'
 
-python3 orchestrate.py status ~/dev/myproject   # anytime
+python3 orchestrate.py status ~/dev/myproject   # anytime (includes usage per agent)
+python3 orchestrate.py doctor ~/dev/myproject   # which checks, reruns and stand-ins apply here
 tail -f "$(ls -t ~/dev/myproject/orchestrator/local/logs/*.log | head -1)"   # live output of the current agent call
 ```
 
@@ -242,6 +250,63 @@ The orchestrator never tells the agents to read the project's `AGENTS.md`; the g
 | `code_standards_spec` | `git+https://github.com/leskapaul/code-standards.git#v0.1.0` | the version `init` (and a greenfield builder) installs; bump it in your personal config |
 | `protect_standards` | `"auto"` | `"auto"`: on while enforced; `true`: always; `false`: off |
 
+## Checks the orchestrator runs (no LLM)
+
+The orchestrator does whatever a tool can do, so the agents' quota goes on the work only they
+can do. Everything here works for any project: it detects what's there, and quietly does
+less when it can't tell. `doctor` (also printed at the start of each run, and in the "started"
+email) lists what's active for a project and what to install or configure for the rest.
+
+**After a failed verify, before any LLM:**
+- **A short list of the failed tests**: test, file:line and the first error line, from test
+  reports written during verify (JUnit XML, which most runners can write, or the jest/vitest
+  and Playwright JSON reporters), else from the usual text output of Playwright, vitest,
+  jest, pytest, go test, cargo test, unittest and node --test. It goes at the top of the
+  verify file and into the fix prompt, so the fixer starts at the failure instead of a
+  50k-character log. `test_reports` sets globs if yours are elsewhere.
+- **Rerun just the failed tests once** (`rerun_failed_cmd: "auto"`, up to
+  `rerun_max_failures`): Playwright by `file:line` and project, vitest/jest by file, pytest
+  by test id. If they pass alone they're flaky, and the round passes without a fix pass. When
+  the failures all came from the last step of a plain `a && b && c` verify command, the rerun
+  is enough. Otherwise the whole verify runs once more, since the later steps never ran.
+  Flaky tests are noted for the reviewer and listed, with counts, in the done email. For other
+  runners, set a command (it must exit 0 only if the tests pass), or `false` to turn it off.
+- **`autofix_cmd`** (off by default), e.g. `npm run format`, `ruff check --fix`, `cargo fmt`:
+  if it changes anything, it's committed and verify runs again.
+
+**Before each review**, pasted into the prompt:
+- changes since the run's start to protected config: the code-standards files when they
+  apply, plus your `protected_paths` globs (as a diff);
+- the files that grew, with net lines added;
+- **coverage of the changed lines**: if verify writes a coverage report (lcov, istanbul
+  `coverage-final.json`, Cobertura XML, coverage.py JSON or a Go coverprofile), the changed
+  lines no test ran, by file. Turn it on in the project, e.g. vitest `coverage.enabled: true`
+  with the `lcov` reporter, `pytest --cov --cov-report=xml`, `go test -coverprofile=cover.out`.
+  Or set `coverage_cmd` to produce one just before the review. Without a report the reviewer is
+  told coverage is unknown;
+- when installed: **gitleaks** on this run's commits (values redacted), **semgrep** with the
+  project's own rules (`.semgrep.yml` or `.semgrep/`; findings new in this run; metrics off),
+  and `npm audit` / `pnpm audit` / `cargo audit` when the lockfile changed
+  (`review_auto_checks: false` turns these off);
+- the output of your `review_checks`, e.g. a script that lists requirements without a test:
+  `"review_checks": [{"name": "traceability", "cmd": "node scripts/traceability.mjs --missing"}]`.
+
+**When a run finishes `done`:** `final_checks` (e.g. mutation testing on the changed files,
+too slow for every round) run once, and their output goes in the done email. That email also
+has the usage summary.
+
+**Usage:** every agent call is logged with its duration. Agents with JSON output (`claude`)
+add tokens and the API list-price equivalent. Agents with a `usage_cmd` (agy: `agy usage`) get
+their quota percentages recorded before and after each call, so you can see what each pass
+cost. `status` and the done email summarise it per agent and per pass.
+
+## Sizing a spec
+
+Each round re-verifies and re-reviews the whole change, and the first agent call does the
+most work. A spec that's a slice the builder can finish and pass in one or two rounds uses
+less quota than a large one that drags through five. Split big iterations into several specs
+run one after another, each with its own verification criteria.
+
 ## Usage limits and auth
 
 When an agent's output matches `limit_patterns` (usage limit, 429, quota, ...), the driver:
@@ -252,8 +317,15 @@ When an agent's output matches `limit_patterns` (usage limit, 429, quota, ...), 
    first, then to the other role's agent (`"@other"`). Agents whose CLI isn't installed are
    skipped, a stand-in that keeps failing is dropped for the next one, and `[]` means no
    stand-in. Note that Claude's deny rules don't apply to `agy-claude`, as with `agy`,
-3. otherwise sleeps until the reset time the agent reported (e.g. Claude's "resets 11:50am
-   (America/New_York)"), or every `limit_retry_minutes` if none, and keeps sending digests meanwhile.
+3. otherwise sleeps until the reset time the agent reported (Claude's "resets 11:50am
+   (America/New_York)", agy's "Resets in 2h14m15s"), or every `limit_retry_minutes` if
+   none, and keeps sending digests meanwhile.
+
+**Hung agents:** agents that print as they work (`progress_output`: agy, agy-claude) are
+stopped after `agent_idle_minutes` (30) without printing anything, rather than running into
+`agent_timeout_minutes`. The retry is told to work step by step instead of waiting on
+subagents or background tasks. Claude prints nothing until it finishes, so for it only the
+timeout applies.
 
 Auth failures (401, expired OAuth token, "please login") email you and retry every
 `auth_retry_minutes`. Log in again in a terminal and it carries on by itself. This matters
@@ -284,7 +356,23 @@ failure. Check `orchestrator/local/logs/` for the real text and add a pattern to
 | `max_agent_failures` | 2 | consecutive non-limit failures before giving up a phase |
 | `fallback_on_limit` | true | borrow another agent when one is limited |
 | `fallbacks` | claude, agy → agy-claude, then `@other` | stand-ins per agent, in order; `@other` is the other role's agent; `[]`: none; agents not listed fall back to `@other` |
-| `agents.<name>.fix_cmd` | none | used instead of `cmd` for fix passes once there has been a review, e.g. the same CLI with a lighter `--model`; when a review repeats an earlier finding, the full `cmd` takes over |
+| `agents.<name>.fix_cmd` | Sonnet for claude, agy-claude | used instead of `cmd` for fix passes once there has been a review; when a review repeats an earlier finding, or verify fails twice running, the full `cmd` takes over |
+| `agents.<name>.followup_review_cmd` | Sonnet for claude, agy-claude | used instead of `review_cmd` for follow-up reviews, with the same step back |
+| `agents.<name>.progress_output` | agy, agy-claude | the CLI prints while working, so `agent_idle_minutes` applies |
+| `agents.<name>.usage_cmd` | `agy usage` for agy, agy-claude | prints quota lines ending in `NN%`; recorded before and after each call |
+| `agents.<name>.resume_args` | `--resume {session}` for claude | how to continue a session (see `resume_builder_session`) |
+| `agents.<name>.env` | none | extra environment variables for that agent |
+| `agent_idle_minutes` | 30 | stop an agent with `progress_output` that has printed nothing this long |
+| `resume_builder_session` | false | experimental: fix passes continue the builder's previous session instead of starting cold. Compare the usage numbers before relying on it |
+| `rerun_failed_cmd`, `rerun_max_failures` | `"auto"`, 5 | see "Checks the orchestrator runs"; `false` turns reruns off |
+| `test_reports` | `"auto"` | globs for JUnit/JSON test reports, or `false` for text only |
+| `autofix_cmd` | none | run after a failed verify; if it changes files, verify again before any LLM |
+| `coverage_report`, `coverage_cmd` | `"auto"`, none | where to find coverage (paths or globs; `false`: off), and an optional command that produces it before each review |
+| `review_checks` | `[]` | commands (or `{"name", "cmd"}`) whose output the reviewer gets |
+| `review_auto_checks` | true | gitleaks, semgrep, dependency audit when installed |
+| `protected_paths` | `[]` | globs whose changes the reviewer sees as a diff |
+| `check_output_max_chars`, `check_timeout_minutes` | 4000, 10 | per check |
+| `final_checks`, `final_check_timeout_minutes` | `[]`, 60 | run once when a run finishes `done` |
 | `review_when_verify_fails` | false | false: a failed verify goes straight to a fix pass |
 | `review_diff_max_lines`, `review_diff_max_chars` | 1500, 60000 | the review prompt includes the diff up to this size |
 | `wait_for_answers_hours` | 24 | keep polling `orchestrator/QUESTIONS.md` and email after finishing |
@@ -298,16 +386,18 @@ failure. Check `orchestrator/local/logs/` for the real text and add a pattern to
 
 Default agent commands:
 ```json
-"claude": {"cmd": ["claude", "-p", "{prompt}", "--dangerously-skip-permissions"]},
+"claude": {"cmd": ["claude", "-p", "{prompt}", "--dangerously-skip-permissions", "--output-format", "json"]},
 "agy":    {"cmd": ["agy", "--dangerously-skip-permissions", "-p", "{prompt}"]},
 "agy-claude": {"cmd": ["agy", "--model", "claude-opus-5-5-high", "--dangerously-skip-permissions", "-p", "{prompt}"]}
 ```
-(each also has a read-only `review_cmd`). `agy models` lists the models agy offers. You can add
-`"--model", "..."` to any command. A lighter model fits fix passes best, since they're narrow:
+Each also has a read-only `review_cmd`. `claude` and `agy-claude` also have Sonnet versions
+for fix passes and follow-up reviews (`fix_cmd`, `followup_review_cmd`). `agy` (Gemini) has
+none by default; `agy models` lists what agy offers. A lighter model fits fix passes and
+follow-ups, since they're narrow. The first review, which sees the whole change, stays on the
+full model. To keep everything on the full model, set the lighter command to the full one:
 ```json
-"agents": {"claude": {"fix_cmd": ["claude", "-p", "{prompt}", "--dangerously-skip-permissions", "--model", "sonnet"]}}
+"agents": {"claude": {"fix_cmd": ["claude", "-p", "{prompt}", "--dangerously-skip-permissions", "--output-format", "json"]}}
 ```
-Keep the reviewer on a strong model: it's the only check on what the tests can't judge.
 `agy-claude` can be a main role too, e.g. `"roles": {"builder": "agy-claude", ...}`.
 
 ## Answering by email
@@ -361,7 +451,7 @@ adversarial passes done.
 
 ## Tests
 
-**Automatic, offline** (run anytime; no network, no tokens, about 10 seconds):
+**Automatic, offline** (run anytime; no network, no tokens, under a minute):
 ```bash
 python3 -m unittest discover -s tests
 ```
@@ -369,6 +459,10 @@ python3 -m unittest discover -s tests
   verify command, stall and cap detection, limit fallback, auth recovery, approvals, the question
   round trip, waiting for answers, resume and guardrails. It drives `tests/fake_agent.py`, a
   scripted stand-in for the agent CLIs.
+- `tests/test_checks.py` and `tests/test_loop_checks.py` cover the checks that need no LLM:
+  runner detection, failed-test parsing (text and reports), reruns of flaky tests, autofix,
+  coverage of changed lines, the reviewer's precomputed checks, final checks, usage records,
+  the idle watchdog, lighter models for follow-ups, and session resume.
 - `tests/test_transport.py` covers the code that talks to the outside world, with in-memory
   stand-ins for SMTP, IMAP and ntfy: SSL and STARTTLS sending, reply parsing (plain and HTML),
   token redaction, folder fallback, duplicate and late replies, network errors, poll interval,

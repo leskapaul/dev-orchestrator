@@ -6,6 +6,7 @@ Usage:
   orchestrate.py init   <project>     scaffold orchestrator/ (SPEC.md, STATUS.md, QUESTIONS.md, config.json)
   orchestrate.py run    <project>     run (or resume) the loop until done / stalled / capped
   orchestrate.py status <project>     print current state
+  orchestrate.py doctor <project>     show which checks, reruns and agents are active here
   orchestrate.py digest <project>     send a progress digest now (cron-friendly)
   orchestrate.py notify-test <project> send a test notification
 
@@ -33,6 +34,9 @@ from email.message import EmailMessage
 from email.utils import parseaddr
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import checks  # noqa: E402  (deterministic checks and report parsing; no LLM)
+
 HERE = Path(__file__).resolve().parent
 PROMPTS = HERE / "prompts"
 TEMPLATES = HERE / "templates"
@@ -44,11 +48,20 @@ PROJECT_FILES = ("SPEC.md", "STATUS.md", "QUESTIONS.md", "config.json")
 
 DEFAULT_CONFIG = {
     "agents": {
+        # --output-format json: claude prints nothing until it finishes either way, and the
+        # JSON adds token usage and a session id (for resume_builder_session).
         "claude": {
-            "cmd": ["claude", "-p", "{prompt}", "--dangerously-skip-permissions"],
+            "cmd": ["claude", "-p", "{prompt}", "--dangerously-skip-permissions",
+                    "--output-format", "json"],
             # read-only: only file-reading tools exist, anything else is refused
             "review_cmd": ["claude", "-p", "{prompt}", "--tools", "Read,Grep,Glob",
-                           "--permission-mode", "dontAsk"],
+                           "--permission-mode", "dontAsk", "--output-format", "json"],
+            "fix_cmd": ["claude", "-p", "{prompt}", "--dangerously-skip-permissions",
+                        "--output-format", "json", "--model", "sonnet"],
+            "followup_review_cmd": ["claude", "-p", "{prompt}", "--tools", "Read,Grep,Glob",
+                                    "--permission-mode", "dontAsk", "--output-format", "json",
+                                    "--model", "sonnet"],
+            "resume_args": ["--resume", "{session}"],
         },
         "agy": {
             "cmd": ["agy", "--dangerously-skip-permissions", "-p", "{prompt}"],
@@ -56,6 +69,8 @@ DEFAULT_CONFIG = {
             # command not on the allow list, so the list is spelled out in the prompt too
             "review_cmd": ["agy", "--mode", "plan", "--settings", "{review_settings}",
                            "-p", "{prompt}"],
+            "progress_output": True,  # prints as it works, so agent_idle_minutes applies
+            "usage_cmd": ["agy", "usage"],  # quota % remaining, recorded before/after calls
         },
         # agy running a Claude model: Google meters its Claude models separately from Gemini,
         # so this is real extra capacity when `claude` or `agy` (Gemini) is rate-limited.
@@ -64,9 +79,21 @@ DEFAULT_CONFIG = {
                     "-p", "{prompt}"],
             "review_cmd": ["agy", "--model", "claude-opus-5-5-high", "--mode", "plan",
                            "--settings", "{review_settings}", "-p", "{prompt}"],
+            "fix_cmd": ["agy", "--model", "claude-sonnet-5-5-high", "--dangerously-skip-permissions",
+                        "-p", "{prompt}"],
+            "followup_review_cmd": ["agy", "--model", "claude-sonnet-5-5-high", "--mode", "plan",
+                                    "--settings", "{review_settings}", "-p", "{prompt}"],
+            "progress_output": True,
+            "usage_cmd": ["agy", "usage"],
         },
-        # Any agent may also have "fix_cmd": used instead of "cmd" for fix passes, e.g. the
-        # same CLI with a lighter --model, since fixes are narrower than the implement pass.
+        # Optional per agent:
+        #   "fix_cmd": used instead of "cmd" for fix passes (a lighter model; fixes are narrower)
+        #   "followup_review_cmd": used instead of "review_cmd" for follow-up reviews
+        #     (both step back to the full model when a finding repeats; see light_pass_ok)
+        #   "progress_output": true if the CLI prints while it works (enables the idle watchdog)
+        #   "usage_cmd": a command printing "... NN%" quota lines, run before and after calls
+        #   "resume_args": e.g. ["--resume", "{session}"], for resume_builder_session
+        #   "env": extra environment variables for this agent
     },
     # terminal commands a read-only reviewer may run (prefix match; the verify command is
     # added automatically). Used by agents whose review_cmd has {review_settings}.
@@ -102,9 +129,40 @@ DEFAULT_CONFIG = {
     "review_diff_max_lines": 1500,
     "review_diff_max_chars": 60000,  # ~15k tokens; also keeps the prompt within argv limits
     "verify_cmd": "auto",
+    # --- deterministic help, no LLM involved (see README "Checks the orchestrator runs") ---
+    # after a failed verify, rerun just the failed tests once; if they pass, they're flaky and
+    # the round passes without a fix pass. "auto" (derive the command), a command, or false.
+    "rerun_failed_cmd": "auto",
+    "rerun_max_failures": 5,   # more failures than this are not flakes: no rerun
+    # test reports to parse for the failed-test list: "auto" (likely names written during
+    # verify), a list of globs, or false (parse the text output only)
+    "test_reports": "auto",
+    # after a failed verify, run this (e.g. "npm run format") and verify again before the LLM
+    "autofix_cmd": None,
+    # for the reviewer, before each review: coverage of the changed lines ("auto" finds
+    # lcov / istanbul / Cobertura / coverage.py / Go reports written by verify; or paths;
+    # or false), optionally produced by coverage_cmd
+    "coverage_report": "auto",
+    "coverage_cmd": None,
+    # project commands whose output the reviewer gets: strings or {"name": .., "cmd": ..}
+    "review_checks": [],
+    # gitleaks / semgrep (with a project config) / dependency audit when installed
+    "review_auto_checks": True,
+    # extra paths whose changes the reviewer sees as a diff (the standards configs are
+    # included automatically while code standards apply)
+    "protected_paths": [],
+    "check_output_max_chars": 4000,  # per check
+    "check_timeout_minutes": 10,
+    # run once when the run finishes (e.g. mutation testing); results go in the done email
+    "final_checks": [],
+    # fix passes continue the builder's previous session (agents with resume_args)
+    "resume_builder_session": False,
     "fail_on_zero_tests": True,
     "verify_timeout_minutes": 30,
     "agent_timeout_minutes": 60,
+    # stop an agent that has printed nothing for this long (agents with progress_output only;
+    # claude prints nothing until it is done). Then it is retried with a note.
+    "agent_idle_minutes": 30,
     "agent_poll_seconds": 30,   # how often email and digests are checked during an agent call
     "max_rounds": 6,
     "max_agent_failures": 2,
@@ -717,11 +775,27 @@ RESET_RE = re.compile(r"\bresets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b
                       r"(?:\s*\(([A-Za-z_]+(?:/[A-Za-z0-9_+-]+)+)\))?", re.I)
 
 
+# agy: "Resets in 2h14m15s", "resets in 59m25s"; also "try again in 3 hours 5 minutes"
+RESET_IN_RE = re.compile(
+    r"\b(?:resets?|try again|retry)\s+in\s+((?:\d+\s*(?:d|days?|h|hrs?|hours?|m|mins?|minutes?|"
+    r"s|secs?|seconds?)(?![a-z])[\s,]*(?:and\s+)?)+)", re.I)
+DURATION_PART = re.compile(r"(\d+)\s*(d|h|m|s)", re.I)
+
+
 def limit_reset_time(output, now_dt=None):
-    """Epoch seconds when a reported usage limit resets ("resets 11:50am (America/New_York)"),
-    or None. Without a time zone the time is read as local time; a time already past means
-    tomorrow."""
-    m = RESET_RE.search(output[-4000:])
+    """Epoch seconds when a reported usage limit resets, or None. Understands a clock time
+    ("resets 11:50am (America/New_York)"; without a time zone it is local time, and a time
+    already past means tomorrow) and a duration ("Resets in 2h14m15s")."""
+    tail = output[-4000:]
+    durations = list(RESET_IN_RE.finditer(tail))
+    if durations:
+        unit = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+        secs = sum(int(n) * unit[u.lower()]
+                   for n, u in DURATION_PART.findall(durations[-1].group(1)))
+        if secs:
+            base = (now_dt or dt.datetime.now(dt.timezone.utc)).timestamp()
+            return base + secs + 60  # a minute of slack after the reset
+    m = RESET_RE.search(tail)
     if not m:
         return None
     hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), m.group(3).lower()
@@ -781,9 +855,11 @@ def ensure_claude_settings(proj):
 
 def light_fix_ok(proj):
     """fix_cmd (a lighter model) is used only after a review, and not once the review repeats
-    an earlier finding: then the full model takes over."""
+    an earlier finding or verify has failed twice running: then the full model takes over."""
     last = proj.state.get("last_review")
     if not last:  # nothing reviewed yet: the implement pass may be far from done
+        return False
+    if proj.state.get("verify_fail_streak", 0) >= 2:
         return False
 
     def titles(r):
@@ -793,9 +869,20 @@ def light_fix_ok(proj):
     return not any(latest & titles(r) for r in range(1, last["round"]))
 
 
+def light_review_ok(proj):
+    """followup_review_cmd (a lighter model) only for a follow-up review, which checks a
+    fix's diff against the previous findings, and not once a finding has repeated."""
+    last = proj.state.get("last_review")
+    if not (proj.cfg.get("git_commit") and last and last.get("commit")):
+        return False
+    return light_fix_ok(proj)
+
+
 def agent_cmd(proj, agent_name, role, label=None):
     spec = proj.cfg["agents"][agent_name]
     if role == "reviewer" and proj.cfg.get("readonly_reviewer") and spec.get("review_cmd"):
+        if spec.get("followup_review_cmd") and light_review_ok(proj):
+            return spec["followup_review_cmd"]
         return spec["review_cmd"]
     if role == "builder" and label == "fix" and spec.get("fix_cmd") and light_fix_ok(proj):
         return spec["fix_cmd"]
@@ -838,9 +925,79 @@ def with_read_dirs(proj, agent_name, base):
     return [base[0]] + extra + list(base[1:]) if extra and flag else list(base)
 
 
+def unwrap_output(output):
+    """(text, meta) for CLIs that print one JSON result object (claude / agy with
+    --output-format json); (output, {}) for anything else."""
+    stripped = output.strip()
+    found, rest = None, stripped
+    if stripped.startswith("{"):
+        try:
+            found, rest = json.loads(stripped), ""
+        except ValueError:
+            found = None
+    if found is None:
+        lines = stripped.splitlines()
+        for i in range(len(lines) - 1, max(-1, len(lines) - 6), -1):
+            line = lines[i].strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    found, rest = json.loads(line), "\n".join(lines[:i] + lines[i + 1:])
+                    break
+                except ValueError:
+                    continue
+    if not isinstance(found, dict):
+        return output, {}
+    if found.get("type") == "result" and "result" in found:  # claude
+        text, err = found.get("result") or "", bool(found.get("is_error"))
+        u = found.get("usage") or {}
+        tokens = {"in": (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)
+                  + (u.get("cache_read_input_tokens") or 0),
+                  "cached": u.get("cache_read_input_tokens") or 0, "out": u.get("output_tokens") or 0}
+        meta = {"session": found.get("session_id"), "tokens": tokens, "is_error": err,
+                "cost": found.get("total_cost_usd"), "turns": found.get("num_turns")}
+    elif "response" in found and "conversation_id" in found:  # agy
+        text = found.get("response") or ""
+        u = found.get("usage") or {}
+        meta = {"session": found.get("conversation_id"), "is_error": found.get("status") != "SUCCESS",
+                "tokens": {"in": u.get("input_tokens") or 0, "cached": u.get("cache_read_tokens") or 0,
+                           "out": (u.get("output_tokens") or 0) + (u.get("thinking_tokens") or 0)},
+                "turns": found.get("num_turns")}
+        if meta["is_error"] and not text:
+            text = json.dumps(found)
+    else:
+        return output, {}
+    return ((rest.strip() + "\n" if rest.strip() else "") + str(text)), meta
+
+
+QUOTA_LINE = re.compile(r"^(.*?\S)\s+(\d{1,3})%", re.M)
+
+
+def quota_snapshot(proj, agent_name):
+    """{label: percent} from the agent's usage_cmd (e.g. `agy usage`), or None."""
+    cmd = proj.cfg["agents"][agent_name].get("usage_cmd")
+    if not cmd:
+        return None
+    try:
+        r = subprocess.run(cmd, cwd=proj.root, capture_output=True, text=True, timeout=30,
+                           env=child_env(proj))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    got = {re.sub(r"\s+", " ", m.group(1)).strip(): int(m.group(2))
+           for m in QUOTA_LINE.finditer(r.stdout or "")}
+    return got or None
+
+
+IDLE_MARK = "[orchestrator] IDLE"
+
+
 def run_agent(proj, agent_name, prompt, label, role="builder"):
     spec = proj.cfg["agents"][agent_name]
     base = with_read_dirs(proj, agent_name, agent_cmd(proj, agent_name, role, label))
+    session = (proj.state.get("sessions") or {}).get(agent_name)
+    resumed = bool(role == "builder" and label == "fix" and proj.cfg.get("resume_builder_session")
+                   and spec.get("resume_args") and session)
+    if resumed:
+        base = base + [a.replace("{session}", session) for a in spec["resume_args"]]
     prompt = prompt.replace(TERMINAL_SLOT, terminal_text(proj, agent_name, role))
     settings = json.dumps({"permissions": {"allow": [f"command({c})" for c in review_allowed(proj)]}})
     cmd = [c.replace("{review_settings}", settings).replace("{prompt}", prompt) for c in base]
@@ -848,12 +1005,16 @@ def run_agent(proj, agent_name, prompt, label, role="builder"):
     ensure_claude_settings(proj)
     proj.logs.mkdir(parents=True, exist_ok=True)
     logfile = proj.logs / f"r{proj.state['round']:02d}-{label}-{agent_name}-{dt.datetime.now():%Y%m%d-%H%M%S-%f}.log"
-    log(f"running {agent_name} for {label} (log: {proj.rel(logfile)})")
+    log(f"running {agent_name} for {label}{' (resuming its session)' if resumed else ''} "
+        f"(log: {proj.rel(logfile)})")
     timeout = proj.cfg["agent_timeout_minutes"] * 60
+    idle = (proj.cfg.get("agent_idle_minutes") or 0) * 60 if spec.get("progress_output") else 0
     poll = float(proj.cfg.get("agent_poll_seconds", 30))
+    quota_before = quota_snapshot(proj, agent_name)
     # The log is written while the agent runs, so `tail -f` shows live progress.
     logfile.write_text(f"$ {' '.join(base)}\n\n--- PROMPT ---\n{prompt}\n\n--- OUTPUT ---\n")
     started, code, proc = now(), None, None
+    size, quiet_since = logfile.stat().st_size, now()
     with open(logfile, "a", buffering=1) as lf:
         try:
             proc = subprocess.Popen(
@@ -871,11 +1032,20 @@ def run_agent(proj, agent_name, prompt, label, role="builder"):
                     lf.write(f"\n{TIMEOUT_MARK}\n")
                     code = -9
                     break
+                if idle and now() - quiet_since >= idle:
+                    kill_group(proc)
+                    lf.write(f"\n{IDLE_MARK}\n")
+                    code = -9
+                    break
                 try:
-                    code = proc.wait(timeout=max(0.05, min(poll, left)))
+                    wait = min(poll, left, idle - (now() - quiet_since)) if idle else min(poll, left)
+                    code = proc.wait(timeout=max(0.05, wait))
                 except subprocess.TimeoutExpired:
                     # Long agent calls must not block email replies and digests.
                     housekeeping(proj)
+                    grown = logfile.stat().st_size
+                    if grown != size:
+                        size, quiet_since = grown, now()
         except FileNotFoundError:
             lf.write(f"[orchestrator] command not found: {cmd[0]}\n")
             code = 127
@@ -887,7 +1057,77 @@ def run_agent(proj, agent_name, prompt, label, role="builder"):
         lf.write(f"\n[orchestrator] exit={code} after {int(now() - started)}s\n")
     output = logfile.read_text().split("--- OUTPUT ---\n", 1)[1]
     output = output.rsplit("\n[orchestrator] exit=", 1)[0]
-    return output, code, classify_failure(proj, output, code)
+    output, meta = unwrap_output(output)
+    if meta:
+        with open(logfile, "a") as lf:  # the JSON is one long line; keep the log readable
+            lf.write(f"\n--- RESULT (from the JSON output) ---\n{output}\n")
+        if meta.get("is_error") and code == 0:
+            code = 1
+    kind = classify_failure(proj, output, code)
+    record_usage(proj, agent_name, role, label, started, code, kind, meta, quota_before)
+    if role == "builder":
+        sessions = proj.state.setdefault("sessions", {})
+        if kind is None and meta.get("session"):
+            sessions[agent_name] = meta["session"]
+        elif resumed and kind == "error":
+            sessions.pop(agent_name, None)  # a broken session: the retry starts fresh
+    return output, code, kind
+
+
+def record_usage(proj, agent, role, label, started, code, kind, meta, quota_before):
+    entry = {"t": started, "round": proj.state["round"], "agent": agent, "role": role,
+             "label": label, "secs": int(now() - started), "exit": code, "kind": kind}
+    for k in ("tokens", "cost", "turns"):
+        if meta.get(k) is not None:
+            entry[k] = meta[k]
+    if quota_before:
+        after = quota_snapshot(proj, agent)
+        if after:
+            entry["quota"] = {k: [quota_before[k], after[k]] for k in quota_before if k in after}
+    usage = proj.state.setdefault("usage", [])
+    usage.append(entry)
+    del usage[:-400]
+
+
+def usage_summary(proj, since=None):
+    usage = [u for u in proj.state.get("usage") or [] if since is None or u["t"] >= since]
+    if not usage:
+        return ""
+    per = {}
+    for u in usage:
+        a = per.setdefault(u["agent"], {"calls": 0, "secs": 0, "in": 0, "out": 0, "cached": 0,
+                                        "cost": 0.0, "limits": 0, "quota": {}, "tok": False})
+        a["calls"] += 1
+        a["secs"] += u.get("secs") or 0
+        a["limits"] += u.get("kind") == "limit"
+        if u.get("tokens"):
+            a["tok"] = True
+            for k in ("in", "out", "cached"):
+                a[k] += u["tokens"].get(k) or 0
+        a["cost"] += u.get("cost") or 0
+        for label, (before, after) in (u.get("quota") or {}).items():
+            if after <= before:  # a reset in between would read as negative use
+                a["quota"][label] = a["quota"].get(label, 0) + before - after
+    lines = ["Usage this run (per agent):"]
+    for agent, a in per.items():
+        bits = [f"{a['calls']} call(s)", f"{a['secs'] // 60} min"]
+        if a["tok"]:
+            bits.append(f"{a['in'] / 1e6:.2f}M tokens in ({a['cached'] / 1e6:.2f}M cached), "
+                        f"{a['out'] / 1e3:.0f}k out")
+        if a["cost"]:
+            bits.append(f"~${a['cost']:.2f} at API list price")
+        if a["limits"]:
+            bits.append(f"{a['limits']} limit hit(s)")
+        lines.append(f"  {agent}: " + ", ".join(bits))
+        for label, used in a["quota"].items():
+            lines.append(f"      quota used: {label}: {used} percentage points")
+    lines.append("By pass:")
+    for u in usage[-30:]:
+        tok = u.get("tokens")
+        lines.append(f"  r{u['round']} {u['label']:<9} {u['agent']:<11} {u['secs'] // 60:>3} min"
+                     + (f"  {tok['in'] / 1e3:.0f}k in / {tok['out'] / 1e3:.0f}k out" if tok else "")
+                     + (f"  [{u['kind']}]" if u.get("kind") else ""))
+    return "\n".join(lines)
 
 
 def kill_group(proc):
@@ -941,6 +1181,10 @@ TIMEOUT_NOTE = ("NOTE: your previous attempt at this task was stopped because it
                 "most likely while waiting on long commands such as the full test suite. Run only "
                 "the tests and checks relevant to what you change; the orchestrator runs the full "
                 "verification itself when you finish. Report before you run out of time.\n\n")
+IDLE_NOTE = ("NOTE: your previous attempt at this task was stopped because it printed nothing for "
+             "{minutes} minutes, most likely while waiting on subagents or background tasks that "
+             "never finished. Do the work yourself, step by step, rather than waiting on "
+             "background work, and keep going until you can report.\n\n")
 
 
 def call_role(proj, role, prompt, label, report_path):
@@ -1013,15 +1257,21 @@ def call_role(proj, role, prompt, label, report_path):
             return report, output
         failures += 1
         timed_out = code == -9 and TIMEOUT_MARK in output
+        went_idle = code == -9 and IDLE_MARK in output
         if "cannot prompt for" in output:
             why = "it tried a command it isn't allowed to run headless"
         elif timed_out:
             why = f"timed out after {proj.cfg['agent_timeout_minutes']} min"
+        elif went_idle:
+            why = f"printed nothing for {proj.cfg['agent_idle_minutes']} min"
         else:
             why = f"exit {code}" if kind == "error" else "no report produced"
         proj.event(f"{agent} {label} failed ({why}), attempt {failures}")
         if timed_out and TIMEOUT_NOTE not in notes.get(agent, []):
             notes.setdefault(agent, []).append(TIMEOUT_NOTE)
+        idle_note = IDLE_NOTE.format(minutes=proj.cfg.get("agent_idle_minutes"))
+        if went_idle and idle_note not in notes.get(agent, []):
+            notes.setdefault(agent, []).append(idle_note)
         if role == "reviewer" and "cannot prompt for" in output and not any(
                 QUOTE_NOTE in n for n in notes.values()):
             # Usually an allowed command refused for unquoted glob characters in a path:
@@ -1094,42 +1344,171 @@ def count_tests(output):
     return total if found else None
 
 
+def run_shell(proj, cmd, minutes=None, what="verify"):
+    """(output, exit code) of a shell command in the project; -9 on timeout."""
+    try:
+        r = subprocess.run(cmd, shell=True, cwd=proj.root, capture_output=True, text=True,
+                           errors="replace", env=child_env(proj),
+                           timeout=(minutes or proj.cfg["verify_timeout_minutes"]) * 60)
+        return (r.stdout or "") + (r.stderr or ""), r.returncode
+    except subprocess.TimeoutExpired:
+        return f"[orchestrator] {what} TIMEOUT", -9
+
+
+def run_gate(proj):
+    """The code-standards gate on its own: (text for the verify file, exit code)."""
+    gate = standards_cmd(proj)
+    log(f"verify: {gate}")
+    sout, scode = run_shell(proj, gate, what="standards")
+    verdict = "" if scode == 0 else (f"[orchestrator] FAIL: {CS_PACKAGE} gate failed; "
+                                     "the tests passed but the code standards did not.\n")
+    return f"\n\n$ {gate}\nexit={scode}\n{verdict}\n{sout[-50000:]}", scode
+
+
+def gate_needed(proj, cmd):
+    return standards_enforced(proj) and not invokes_standards(cmd)
+
+
 def run_verify(proj):
+    s = proj.state
     cmd = verify_cmd(proj)
-    path = proj.out / f"verify-r{proj.state['round']:02d}.txt"
+    path = proj.out / f"verify-r{s['round']:02d}.txt"
+    s["verify_failures"], s["verify_tests_exit"] = [], None
     if not cmd:
         path.write_text(f"(no verify command: {verify_desc(proj)})\n")
         return None, path
     log(f"verify: {cmd}")
-    try:
-        r = subprocess.run(cmd, shell=True, cwd=proj.root, capture_output=True, text=True,
-                           timeout=proj.cfg["verify_timeout_minutes"] * 60, env=child_env(proj))
-        out, code = (r.stdout or "") + (r.stderr or ""), r.returncode
-    except subprocess.TimeoutExpired:
-        out, code = "[orchestrator] verify TIMEOUT", -9
+    started = s["verify_started"] = now()
+    out, code = run_shell(proj, cmd)
     note = ""
     if code == 0 and proj.cfg.get("fail_on_zero_tests") and count_tests(out) == 0:
         code = 99
         note = ("[orchestrator] FAIL: the command exited 0 but ran zero tests, "
                 "so nothing was verified.\n")
-    text = f"$ {cmd}\nexit={code}\n{note}\n{out[-50000:]}"
-    if code == 0 and standards_enforced(proj) and not invokes_standards(cmd):
+    s["verify_tests_exit"] = code
+    listed = ""
+    if code not in (0, 99, -9):
+        found, source = checks.collect_failures(
+            proj.root, out, started,
+            proj.cfg.get("test_reports") if proj.cfg.get("test_reports") != "auto" else None)
+        s["verify_failures"] = found[:50]
+        if found:
+            listed = (f"[orchestrator] FAILED TESTS ({len(found)}, from the {source}; the full "
+                      f"output follows):\n{checks.failure_list(found)}\n\n")
+    text = f"$ {cmd}\nexit={code}\n{note}{listed}\n{out[-50000:]}"
+    if code == 0 and gate_needed(proj, cmd):
         # zero-test detection above only ever sees the test command's own output
-        gate = standards_cmd(proj)
-        log(f"verify: {gate}")
-        try:
-            r = subprocess.run(gate, shell=True, cwd=proj.root, capture_output=True, text=True,
-                               timeout=proj.cfg["verify_timeout_minutes"] * 60, env=child_env(proj))
-            sout, scode = (r.stdout or "") + (r.stderr or ""), r.returncode
-        except subprocess.TimeoutExpired:
-            sout, scode = "[orchestrator] standards TIMEOUT", -9
-        verdict = "" if scode == 0 else (f"[orchestrator] FAIL: {CS_PACKAGE} gate failed; "
-                                         "the tests passed but the code standards did not.\n")
-        text += f"\n\n$ {gate}\nexit={scode}\n{verdict}\n{sout[-50000:]}"
+        gate_text, scode = run_gate(proj)
+        text += gate_text
         if scode != 0:
             code = scode
     path.write_text(text)
     return code == 0, path
+
+
+def flaky_key(f):
+    return f"{f.get('file') or ''} > {f['test']}" + (f" [{f['project']}]" if f.get("project") else "")
+
+
+def rerun_failed(proj, path):
+    """Rerun just the failed tests once. True when they all pass, i.e. they were flaky, and
+    the round can pass without an LLM fix (the rest of verify is rerun when needed)."""
+    s, cfg = proj.state, proj.cfg
+    mode = cfg.get("rerun_failed_cmd", "auto")
+    fails = s.get("verify_failures") or []
+    if not mode or not fails or s.get("verify_tests_exit") in (0, 99, -9, None):
+        return False
+    if len(fails) > int(cfg.get("rerun_max_failures") or 0):
+        return False
+    if mode == "auto":
+        cmds = checks.rerun_commands(fails, proj.root)
+        if cmds is None:  # e.g. failures came from a JUnit report: target from the text
+            text_fails = checks.parse_text(path.read_text(errors="replace"))
+            cmds = checks.rerun_commands(text_fails, proj.root) if text_fails else None
+        if not cmds:
+            return False
+    else:
+        cmds = [mode]
+    report, ok = [], True
+    for c in cmds:
+        log(f"verify: rerunning the failed tests: {c}")
+        out, code = run_shell(proj, c, what="rerun")
+        good = code == 0 and checks.failed_count(out) == 0 and (
+            checks.passed_count(out) > 0 or mode != "auto")
+        report.append(f"$ {c}\nexit={code}\n{out[-6000:]}")
+        ok = ok and good
+        if not ok:
+            break
+    with open(path, "a") as f:
+        f.write("\n\n[orchestrator] RERUN of just the failed tests:\n" + "\n\n".join(report) + "\n")
+    names = [flaky_key(f) for f in fails]
+    if not ok:
+        proj.event(f"verify: the {len(fails)} failed test(s) failed again when rerun; not flaky")
+        return False
+    cmd = verify_cmd(proj)
+    failed_runners = {f["runner"] for f in fails}
+    last = checks.last_step_runners(cmd, proj.root)
+    covered = last is not None and all(
+        r in last or (r == "vitest/jest" and last & {"vitest", "jest"}) for r in failed_runners)
+    if covered:
+        # every failure came from the last step, so the earlier steps had passed
+        passed = True
+        if gate_needed(proj, cmd):
+            gate_text, scode = run_gate(proj)
+            with open(path, "a") as f:
+                f.write(gate_text)
+            passed = scode == 0
+    else:
+        proj.event("verify: the failed tests passed when rerun alone; running the full "
+                   "verify again, since steps after the failure never ran")
+        first = path.with_name(path.stem + "-first-attempt.txt")
+        shutil.copy(path, first)
+        passed, _ = run_verify(proj)
+        if passed:
+            with open(path, "a") as f:
+                f.write(f"\n[orchestrator] the first attempt failed: see {first.name}\n")
+    if passed:
+        flaky = s.setdefault("flaky", {})
+        for n in names:
+            flaky[n] = flaky.get(n, 0) + 1
+        s["flaky_round"] = {"round": s["round"], "tests": names}
+        text = path.read_text(errors="replace")
+        path.write_text("[orchestrator] RESULT: PASS. The failed test(s) listed below passed when "
+                        "rerun alone, so they are treated as flaky: "
+                        + "; ".join(names[:10]) + "\n\n" + text)
+        proj.event(f"verify: PASS after rerun; flaky: {'; '.join(names[:5])}")
+    return passed
+
+
+def try_autofix(proj):
+    """Run autofix_cmd after a failed verify; True if it changed anything (then verify again)."""
+    cmd = proj.cfg.get("autofix_cmd")
+    if not cmd:
+        return False
+    before = tree_fingerprint(proj)
+    log(f"verify failed; running autofix: {cmd}")
+    out, code = run_shell(proj, cmd, minutes=proj.cfg.get("check_timeout_minutes"), what="autofix")
+    if tree_fingerprint(proj) == before:
+        proj.event(f"autofix (`{cmd}`) changed nothing" + (f" (exit {code})" if code else ""))
+        return False
+    git_commit(proj, f"orchestrator: round {proj.state['round']} autofix")
+    proj.event(f"autofix (`{cmd}`) changed files; verifying again")
+    return True
+
+
+def recover_verify(proj, path):
+    """After a failed verify, the cheap, deterministic remedies before an LLM fix pass.
+    Returns (passed, path)."""
+    if rerun_failed(proj, path):
+        return True, path
+    if try_autofix(proj):
+        first = path.with_name(path.stem + "-before-autofix.txt")
+        shutil.copy(path, first)
+        passed, path = run_verify(proj)
+        if passed is False:
+            passed = rerun_failed(proj, path)
+        return passed, path
+    return False, path
 
 
 def git_commit(proj, message):
@@ -1228,6 +1607,7 @@ def phase_build(proj, kind):
                     verify_path=proj.rel(prev_verify) if prev_verify.exists() else "(none)",
                     answers=answers_block(answered), verify_block=verify_block(proj, "builder"),
                     standards_block=standards_block(proj, "builder", kind),
+                    failures=failures_block(proj),
                     directive=proj.cfg.get("directive") or "")
     report, _ = call_role(proj, "builder", prompt, kind, report_path)
     if report is None:
@@ -1529,6 +1909,174 @@ def changes_block(proj):
             "serious problem.")
 
 
+STANDARDS_PATHS = [".standards", "eslint.config.*", ".eslintrc", ".eslintrc.*", ".jscpd.json",
+                   ".dependency-cruiser.*", "knip.json", ".prettierrc", ".prettierrc.*",
+                   ".prettierignore"]
+LOCKFILE_AUDITS = [  # (lockfile, tool on PATH, command)
+    ("package-lock.json", "npm", "npm audit --omit=dev --audit-level=high"),
+    ("pnpm-lock.yaml", "pnpm", "pnpm audit --prod --audit-level high"),
+    ("Cargo.lock", "cargo-audit", "cargo audit"),
+]
+SEMGREP_CONFIGS = [".semgrep.yml", ".semgrep.yaml", "semgrep.yml", "semgrep.yaml", ".semgrep"]
+
+
+def cap(text, limit):
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n... ({len(text) - limit} more characters cut)"
+
+
+def protected_paths(proj):
+    paths = list(STANDARDS_PATHS) if (standards_enforced(proj) or protect_standards_active(proj)) else []
+    return paths + list(proj.cfg.get("protected_paths") or [])
+
+
+def protected_changes(proj, base):
+    paths = protected_paths(proj)
+    if not paths:
+        return None
+    spec = ["--"] + paths
+    stat = git(proj.root, "diff", "--relative", "--stat=150", base, *spec).stdout.strip()
+    if not stat:
+        return f"No changes since {base[:12]} to: {', '.join(paths)}."
+    diff = git(proj.root, "diff", "--relative", base, *spec).stdout
+    return (f"Changed since {base[:12]}:\n{stat}\n\n<<<DIFF\n"
+            f"{cap(diff, proj.cfg['check_output_max_chars'])}\nDIFF>>>")
+
+
+def growth_text(proj, base):
+    rows = []
+    out = git(proj.root, "diff", "--relative", "--numstat", base, "--", ".",
+              f":(exclude){ORCH_DIR}").stdout
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue  # binary
+        net = int(parts[0]) - int(parts[1])
+        if net > 0:
+            f = parts[2]
+            try:
+                total = len((proj.root / f).read_text(errors="replace").splitlines())
+                rows.append((net, f"- {f}: +{net} net lines (now {total})"))
+            except OSError:
+                rows.append((net, f"- {f}: +{net} net lines"))
+    if not rows:
+        return f"No file grew since {base[:12]}."
+    rows.sort(key=lambda r: -r[0])
+    more = f"\n- ... and {len(rows) - 25} more" if len(rows) > 25 else ""
+    return (f"Files that grew since {base[:12]} (lines added minus removed; new files "
+            "included):\n" + "\n".join(r[1] for r in rows[:25]) + more)
+
+
+def coverage_text(proj, base):
+    setting = proj.cfg.get("coverage_report", "auto")
+    if setting is False:
+        return None
+    since = proj.state.get("verify_started") or 0
+    if proj.cfg.get("coverage_cmd"):
+        since = now()
+        log(f"coverage: {proj.cfg['coverage_cmd']}")
+        out, code = run_shell(proj, proj.cfg["coverage_cmd"], what="coverage")
+        if code != 0:
+            return f"coverage_cmd failed (exit {code}):\n{cap(out[-2000:], 2000)}"
+    configured = None if setting == "auto" else ([setting] if isinstance(setting, str) else setting)
+    reports = checks.find_coverage(proj.root, since, configured)
+    if not reports:
+        return ("No coverage report was written during verify, so coverage of the changed "
+                "lines is unknown. (To enable: have verify write lcov, istanbul JSON, Cobertura "
+                "XML, coverage.py JSON or a Go coverprofile; see README.)")
+    cov = {}
+    for r in reports:
+        try:
+            got = checks.parse_coverage(r, proj.root)
+        except (OSError, ValueError):
+            got = None
+        for f, (ins, hit) in (got or {}).items():
+            a, b = cov.setdefault(f, (set(), set()))
+            a |= ins
+            b |= hit
+    if not cov:
+        return "A coverage report was found but couldn't be read: " + ", ".join(
+            proj.rel(r) for r in reports)
+    diff = git(proj.root, "diff", "--relative", "-U0", base, "--", ".", f":(exclude){ORCH_DIR}").stdout
+    return (f"From {', '.join(proj.rel(r) for r in reports[:3])}: "
+            + checks.coverage_summary(cov, checks.changed_lines(diff)))
+
+
+def auto_checks(proj, base):
+    """gitleaks, semgrep and dependency audits, when installed and relevant."""
+    if not proj.cfg.get("review_auto_checks"):
+        return []
+    out, limit, minutes = [], proj.cfg["check_output_max_chars"], proj.cfg["check_timeout_minutes"]
+    if shutil.which("gitleaks"):
+        text, code = run_shell(proj, f"gitleaks detect --source . --log-opts={base}..HEAD "
+                                     "--redact --no-banner --no-color -v", minutes, "gitleaks")
+        out.append(("gitleaks (secrets in this run's commits; values redacted)",
+                    "No leaks found." if code == 0 else
+                    cap(text, limit) if code == 1 else f"gitleaks failed (exit {code}): {cap(text, 500)}"))
+    cfg_file = next((c for c in SEMGREP_CONFIGS if (proj.root / c).exists()), None)
+    if cfg_file and shutil.which("semgrep"):
+        text, code = run_shell(proj, f"semgrep scan --config {cfg_file} --metrics=off --error "
+                                     f"--quiet --baseline-commit {base}", minutes, "semgrep")
+        out.append((f"semgrep ({cfg_file}; findings new in this run)",
+                    "No findings." if code == 0 else cap(text, limit)))
+    changed = set(git(proj.root, "diff", "--relative", "--name-only", base).stdout.split())
+    for lockfile, tool, cmd in LOCKFILE_AUDITS:
+        if lockfile in changed and shutil.which(tool):
+            text, code = run_shell(proj, cmd, minutes, "audit")
+            out.append((f"`{cmd}` ({lockfile} changed in this run)",
+                        "No advisories at this level." if code == 0 else cap(text, limit)))
+    return out
+
+
+def review_check_results(proj):
+    out = []
+    for i, entry in enumerate(proj.cfg.get("review_checks") or []):
+        cmd = entry.get("cmd") if isinstance(entry, dict) else entry
+        name = (entry.get("name") if isinstance(entry, dict) else None) or cmd
+        if not cmd:
+            continue
+        log(f"review check: {cmd}")
+        text, code = run_shell(proj, cmd, proj.cfg["check_timeout_minutes"], "check")
+        out.append((f"{name} (exit {code})", cap(text, proj.cfg["check_output_max_chars"]) or "(no output)"))
+    return out
+
+
+def checks_block(proj):
+    """Facts the orchestrator gathers for the reviewer, so it doesn't have to (a Claude
+    reviewer has no terminal at all, and every agent tool call re-sends the whole context)."""
+    base = base_commit(proj)
+    parts = []
+    flaky = proj.state.get("flaky_round")
+    if flaky and flaky.get("round") == proj.state["round"]:
+        parts.append(("Flaky tests", "These failed in verify this round but passed when rerun "
+                      "alone, so the round counts as passed: " + "; ".join(flaky["tests"])
+                      + ". Treat it as a finding only if the test or the code under it is wrong."))
+    if base:
+        for title, fn in (("Protected config", protected_changes), ("Growth", growth_text),
+                          ("Coverage of the changed lines", coverage_text)):
+            text = fn(proj, base)
+            if text:
+                parts.append((title, text))
+        parts += auto_checks(proj, base)
+    parts += review_check_results(proj)
+    if not parts:
+        return ""
+    body = "\n\n".join(f"### {t}\n{b}" for t, b in parts)
+    return ("PRECOMPUTED CHECKS: the orchestrator ran these just now. Use the results; don't try "
+            "to run them yourself.\n\n" + body)
+
+
+def failures_block(proj):
+    """The failed tests, for a fix pass after a failed verify."""
+    fails = proj.state.get("verify_failures") or []
+    if proj.state.get("verify_passed") is not False or not fails:
+        return ""
+    return ("FAILED TESTS last round (parsed; the full output is in the verify file):\n"
+            + checks.failure_list(fails))
+
+
 def phase_review(proj):
     r = proj.state["round"]
     report_path = proj.out / f"review-r{r:02d}.json"
@@ -1536,7 +2084,8 @@ def phase_review(proj):
     prompt = render("review.md", round=r, report_path=proj.rel(report_path),
                     verify_path=proj.rel(verify_path), verify_block=verify_block(proj, "reviewer"),
                     standards_block=standards_block(proj, "reviewer"),
-                    changes=changes_block(proj), directive=proj.cfg.get("directive") or "")
+                    changes=changes_block(proj), checks=checks_block(proj),
+                    directive=proj.cfg.get("directive") or "")
     report, _ = call_role(proj, "reviewer", prompt, "review", report_path)
     if report is None:
         return None
@@ -1577,6 +2126,33 @@ def converged_message(proj):
     return f"converged in round {proj.state['round']}: review found nothing actionable"
 
 
+def run_final_checks(proj):
+    """final_checks, once per finished run (expensive tools such as mutation testing)."""
+    entries = proj.cfg.get("final_checks") or []
+    if not entries:
+        return ""
+    results = []
+    for entry in entries:
+        cmd = entry.get("cmd") if isinstance(entry, dict) else entry
+        name = (entry.get("name") if isinstance(entry, dict) else None) or cmd
+        log(f"final check: {cmd}")
+        text, code = run_shell(proj, cmd, proj.cfg.get("final_check_timeout_minutes") or 60, "final check")
+        results.append(f"### {name} (exit {code})\n{text[-20000:]}")
+    path = proj.out / "final-checks.txt"
+    path.write_text("\n\n".join(results) + "\n")
+    shown = "\n\n".join(cap(r, 3000) for r in results)
+    return f"Final checks (full output in {proj.rel(path)}):\n{shown}"
+
+
+def flaky_summary(proj):
+    flaky = proj.state.get("flaky") or {}
+    if not flaky:
+        return ""
+    rows = sorted(flaky.items(), key=lambda kv: -kv[1])
+    return ("Flaky tests this run (failed, then passed when rerun alone; worth fixing, "
+            "especially any that repeat):\n" + "\n".join(f"- {k}: {n}x" for k, n in rows[:20]))
+
+
 def finish(proj, status, msg):
     proj.state["status"] = status
     if status != "failed":  # a failed phase stays current, so `run` retries it
@@ -1586,6 +2162,14 @@ def finish(proj, status, msg):
     proj.event(msg)
     open_q = [q for q in load_questions(proj) if q["status"] == "open"]
     extra = f"\n\n{len(open_q)} question(s) still open in orchestrator/QUESTIONS.md." if open_q else ""
+    if status == "done" and proj.state.get("final_checks_round") != proj.state["round"]:
+        proj.state["final_checks_round"] = proj.state["round"]
+        final = run_final_checks(proj)
+        if final:
+            extra += "\n\n" + final
+    for part in (flaky_summary(proj), usage_summary(proj)):
+        if part:
+            extra += "\n\n" + part
     notify(proj, f"{status}: {msg}", msg + extra + "\n\n" + digest_text(proj))
 
 
@@ -1597,7 +2181,9 @@ def run_loop(proj):
         # QUESTIONS.md is committed and outlives runs; this run's questions start here
         s["first_qid"] = max([q["id"] for q in load_questions(proj)] + [0]) + 1
         proj.event("started")
-        notify(proj, "started", f"Orchestrator started on {proj.root}.")
+        report = doctor_text(proj)
+        log("checks for this project:\n" + report)
+        notify(proj, "started", f"Orchestrator started on {proj.root}.\n\n{report}")
     elif s["status"] == "failed":
         s["status"] = "running"
         proj.event("resuming after an earlier failure" if s["phase"] == "done"
@@ -1632,8 +2218,12 @@ def run_loop(proj):
                 return finish(proj, "failed", f"{phase} failed repeatedly; see logs")
             s["phase"] = "verify"
         elif phase == "verify":
+            s.pop("flaky_round", None)
             passed, path = run_verify(proj)
+            if passed is False:
+                passed, path = recover_verify(proj, path)
             s["verify_passed"] = passed
+            s["verify_fail_streak"] = s.get("verify_fail_streak", 0) + 1 if passed is False else 0
             proj.event(f"verify: {'no command' if passed is None else ('PASS' if passed else 'FAIL')}")
             s["phase"] = "review"
             tree = tree_fingerprint(proj)
@@ -1840,7 +2430,94 @@ def check_standards_at_start(proj):
 
 
 def cmd_status(args):
-    print(digest_text(Project(args.project)))
+    proj = Project(args.project)
+    print(digest_text(proj))
+    usage = usage_summary(proj)
+    if usage:
+        print("\n" + usage)
+
+
+def doctor_text(proj):
+    """What the orchestrator will do for this project, so nothing is silently missing."""
+    cfg, root, lines = proj.cfg, proj.root, []
+    lim = proj.state.get("limited_until") or {}
+
+    def agent_line(role):
+        a = cfg["roles"][role]
+        bits = [a + ("" if agent_installed(proj, a) else " (NOT INSTALLED)")]
+        if lim.get(a, 0) > now():
+            bits.append(f"limited until {ts(lim[a])}")
+        chain = fallback_chain(proj, a, role) if cfg.get("fallback_on_limit") else []
+        bits.append("stand-ins: " + (" -> ".join(chain) if chain else "none"))
+        spec = cfg["agents"].get(a, {})
+        light = "fix_cmd" if role == "builder" else "followup_review_cmd"
+        if spec.get(light):
+            bits.append("lighter model for " + ("fix passes" if role == "builder" else "follow-up reviews"))
+        if spec.get("progress_output") and cfg.get("agent_idle_minutes"):
+            bits.append(f"stopped after {cfg['agent_idle_minutes']} min without output")
+        return f"{role}: " + "; ".join(bits)
+
+    lines += [agent_line("builder"), agent_line("reviewer")]
+    if cfg.get("resume_builder_session"):
+        lines.append("fix passes resume the builder's session (agents with resume_args)")
+    vc = verify_cmd(proj)
+    lines.append(f"verify: {verify_desc(proj)}")
+    runners = checks.runners_in(checks.expand_scripts(vc, root)) if vc else []
+    lines.append("test runners seen in verify: " + (", ".join(runners) or
+                 ("none recognised" if vc else "(verify command not chosen yet)")))
+    tr = cfg.get("test_reports", "auto")
+    lines.append("failed-test list: " + ("verify's text output only" if tr is False else
+                 f"reports matching {tr}, else the text output" if tr != "auto" else
+                 "test reports written during verify (JUnit XML, jest/vitest or Playwright "
+                 "JSON) if any, else the text output"))
+    rr = cfg.get("rerun_failed_cmd", "auto")
+    if not rr:
+        lines.append("rerun of failed tests: off")
+    elif rr == "auto":
+        ok = [r for r in runners if r in ("playwright", "vitest", "jest", "pytest")]
+        no = [r for r in runners if r not in ok]
+        lines.append(f"rerun of failed tests (up to {cfg.get('rerun_max_failures')}): "
+                     + (f"automatic for {', '.join(ok)}" if ok else "no supported runner seen")
+                     + (f"; not for {', '.join(no)} (set rerun_failed_cmd)" if no else ""))
+    else:
+        lines.append(f"rerun of failed tests: `{rr}`")
+    lines.append("autofix after a failed verify: " + (f"`{cfg['autofix_cmd']}`" if cfg.get("autofix_cmd") else "off"))
+    cs = tristate(cfg.get("code_standards", "auto"))
+    lines.append(f"code standards: {'off' if cs is False else inspect_code_standards(root)[0]}")
+    lines.append("reviewer gets: the diff, protected-config changes"
+                 + (f" ({len(protected_paths(proj))} paths)" if protected_paths(proj) else " (none configured)")
+                 + ", files that grew")
+    covset = cfg.get("coverage_report", "auto")
+    if covset is False:
+        lines.append("coverage of changed lines: off")
+    else:
+        configured = None if covset == "auto" else ([covset] if isinstance(covset, str) else covset)
+        found = checks.find_coverage(root, 0, configured)
+        lines.append("coverage of changed lines: " + (
+            f"report found ({', '.join(proj.rel(f) for f in found[:2])}); used when verify rewrites it"
+            if found else "no coverage report found; have verify write one (lcov, istanbul JSON, "
+                          "Cobertura, coverage.py JSON, Go coverprofile)")
+            + (f"; produced by `{cfg['coverage_cmd']}`" if cfg.get("coverage_cmd") else ""))
+    if cfg.get("review_auto_checks"):
+        lines.append("gitleaks: " + ("on" if shutil.which("gitleaks") else "not installed"))
+        sg = next((c for c in SEMGREP_CONFIGS if (root / c).exists()), None)
+        lines.append("semgrep: " + ("on (" + sg + ")" if sg and shutil.which("semgrep") else
+                                    "no project config" if shutil.which("semgrep") else "not installed"))
+        audits = [cmd for lockfile, tool, cmd in LOCKFILE_AUDITS
+                  if (root / lockfile).exists() and shutil.which(tool)]
+        lines.append("dependency audit when the lockfile changes: " + (", ".join(audits) or "none applicable"))
+    else:
+        lines.append("gitleaks / semgrep / audit: off (review_auto_checks)")
+    rc = cfg.get("review_checks") or []
+    lines.append(f"review_checks: {len(rc)} configured" if rc else "review_checks: none")
+    fc = cfg.get("final_checks") or []
+    lines.append(f"final_checks: {len(fc)} configured" if fc else "final_checks: none")
+    return "\n".join("  " + l for l in lines)
+
+
+def cmd_doctor(args):
+    proj = Project(args.project)
+    print(f"dev-orchestrator for {proj.root}:\n{doctor_text(proj)}")
 
 
 def cmd_digest(args):
@@ -1858,7 +2535,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name, fn in (("init", cmd_init), ("run", cmd_run), ("status", cmd_status),
-                     ("digest", cmd_digest), ("notify-test", cmd_notify_test)):
+                     ("doctor", cmd_doctor), ("digest", cmd_digest),
+                     ("notify-test", cmd_notify_test)):
         p = sub.add_parser(name)
         p.add_argument("project")
         if name == "init":

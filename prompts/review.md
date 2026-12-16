@@ -8,6 +8,8 @@ OUTSIDE-THIS-DIRECTORY RULE: {{directive}}
 
 {{changes}}
 
+{{checks}}
+
 Judge the work against orchestrator/SPEC.md, especially its verification criteria. Look for:
 - spec requirements that are missing, wrong, or only partly done
 - correctness bugs, unhandled edge cases, error handling, security problems

@@ -12,6 +12,8 @@ That covers anything outside this repository: installing global packages or tool
 
 {{verify_block}}
 
+{{failures}}
+
 {{standards_block}}
 
 Do this:

@@ -64,25 +64,29 @@ DEFAULT_CONFIG = {
             "resume_args": ["--resume", "{session}"],
         },
         "agy": {
-            "cmd": ["agy", "--dangerously-skip-permissions", "-p", "{prompt}"],
+            "cmd": ["agy", "--dangerously-skip-permissions", "--output-format", "stream-json",
+                    "-p", "{prompt}"],
             # plan mode can't edit files; headless agy aborts the whole run if it tries a
             # command not on the allow list, so the list is spelled out in the prompt too
             "review_cmd": ["agy", "--mode", "plan", "--settings", "{review_settings}",
-                           "-p", "{prompt}"],
-            "progress_output": True,  # prints as it works, so agent_idle_minutes applies
+                           "--output-format", "stream-json", "-p", "{prompt}"],
+            "progress_output": True,  # stream-json prints a line per step and tool call, so
+                                      # agent_idle_minutes applies
             "usage_cmd": ["agy", "usage"],  # quota % remaining, recorded before/after calls
         },
         # agy running a Claude model: Google meters its Claude models separately from Gemini,
         # so this is real extra capacity when `claude` or `agy` (Gemini) is rate-limited.
         "agy-claude": {
             "cmd": ["agy", "--model", "claude-opus-5-5-high", "--dangerously-skip-permissions",
-                    "-p", "{prompt}"],
+                    "--output-format", "stream-json", "-p", "{prompt}"],
             "review_cmd": ["agy", "--model", "claude-opus-5-5-high", "--mode", "plan",
-                           "--settings", "{review_settings}", "-p", "{prompt}"],
+                           "--settings", "{review_settings}", "--output-format", "stream-json",
+                           "-p", "{prompt}"],
             "fix_cmd": ["agy", "--model", "claude-sonnet-5-5-high", "--dangerously-skip-permissions",
-                        "-p", "{prompt}"],
+                        "--output-format", "stream-json", "-p", "{prompt}"],
             "followup_review_cmd": ["agy", "--model", "claude-sonnet-5-5-high", "--mode", "plan",
-                                    "--settings", "{review_settings}", "-p", "{prompt}"],
+                                    "--settings", "{review_settings}", "--output-format",
+                                    "stream-json", "-p", "{prompt}"],
             "progress_output": True,
             "usage_cmd": ["agy", "usage"],
         },
@@ -90,7 +94,8 @@ DEFAULT_CONFIG = {
         #   "fix_cmd": used instead of "cmd" for fix passes (a lighter model; fixes are narrower)
         #   "followup_review_cmd": used instead of "review_cmd" for follow-up reviews
         #     (both step back to the full model when a finding repeats; see light_pass_ok)
-        #   "progress_output": true if the CLI prints while it works (enables the idle watchdog)
+        #   "progress_output": true if the CLI prints while it works, tool calls included
+        #     (enables the idle watchdog; agy does with --output-format stream-json)
         #   "usage_cmd": a command printing "... NN%" quota lines, run before and after calls
         #   "resume_args": e.g. ["--resume", "{session}"], for resume_builder_session
         #   "env": extra environment variables for this agent
@@ -160,8 +165,9 @@ DEFAULT_CONFIG = {
     "fail_on_zero_tests": True,
     "verify_timeout_minutes": 30,
     "agent_timeout_minutes": 60,
-    # stop an agent that has printed nothing for this long (agents with progress_output only;
-    # claude prints nothing until it is done). Then it is retried with a note.
+    # stop an agent that has printed nothing for this long (agents with progress_output only:
+    # agy's stream-json prints every step and tool call; claude prints nothing until it is
+    # done). Then it is retried with a note.
     "agent_idle_minutes": 30,
     "agent_poll_seconds": 30,   # how often email and digests are checked during an agent call
     "max_rounds": 6,
@@ -925,9 +931,78 @@ def with_read_dirs(proj, agent_name, base):
     return [base[0]] + extra + list(base[1:]) if extra and flag else list(base)
 
 
+STREAM_EVENTS = ("init", "step_update", "result", "error")
+
+
+def stream_events(output):
+    """agy --output-format stream-json: (events, other lines), or (None, None) if the
+    output isn't an event stream."""
+    events, other = [], []
+    for line in output.splitlines():
+        t = line.strip()
+        if t.startswith("{") and t.endswith("}"):
+            try:
+                ev = json.loads(t)
+            except ValueError:
+                ev = None
+            # agy's shape: {"event": "<kind>", "<kind>": {...}}
+            name = ev.get("event") if isinstance(ev, dict) else None
+            if isinstance(name, str) and (name in STREAM_EVENTS or name in ev):
+                events.append(ev)
+                continue
+        other.append(line)
+    return (events, other) if events else (None, None)
+
+
+def unwrap_stream(events, other):
+    """(text, meta) from an agy event stream. Lines that aren't events (stderr: limit
+    messages, errors) are kept ahead of the text so failures can still be classified."""
+    result = next((e["result"] for e in reversed(events)
+                   if e.get("event") == "result" and isinstance(e.get("result"), dict)), None)
+    # events other than progress (errors, or kinds added later) that mention a failure
+    errors = [json.dumps(e) for e in events if e.get("event") not in ("init", "step_update", "result")
+              and re.search(r"error|fail|quota|limit|exhaust", json.dumps(e), re.I)]
+    rest = "\n".join(l for l in other if l.strip())
+    if result is None:  # stopped before it finished: keep what it had said so far
+        text = "".join((e.get("step_update") or {}).get("text_delta") or "" for e in events)
+        conv = next((c for e in events for c in [e.get("conversation_id"),
+                     (e.get("step_update") or {}).get("conversation_id")] if c), None)
+        meta = {"session": conv, "is_error": False}  # the exit code decides
+        tokens = {"in": 0, "cached": 0, "out": 0}
+        for e in events:
+            u = (e.get("step_update") or {}).get("usage") or {}
+            tokens["in"] += (u.get("input_tokens") or 0) + (u.get("cache_read_tokens") or 0)
+            tokens["cached"] += u.get("cache_read_tokens") or 0
+            tokens["out"] += (u.get("output_tokens") or 0) + (u.get("thinking_tokens") or 0)
+        if any(tokens.values()):
+            meta["tokens"] = tokens
+    else:
+        text, meta = agy_result(result)
+    head = "\n".join(x for x in [rest] + errors if x)
+    return (head + "\n" if head else "") + text, meta
+
+
+def agy_result(found):
+    text = found.get("response") or ""
+    u = found.get("usage") or {}
+    meta = {"session": found.get("conversation_id"), "is_error": found.get("status") != "SUCCESS",
+            # agy's input_tokens excludes cache reads; "in" counts both, as for claude
+            "tokens": {"in": (u.get("input_tokens") or 0) + (u.get("cache_read_tokens") or 0),
+                       "cached": u.get("cache_read_tokens") or 0,
+                       "out": (u.get("output_tokens") or 0) + (u.get("thinking_tokens") or 0)},
+            "turns": found.get("num_turns")}
+    if meta["is_error"]:  # keep the error details (a limit message, say) for classifying
+        details = {k: v for k, v in found.items() if k not in ("response", "usage")}
+        text = json.dumps(details) + ("\n" + str(text) if text else "")
+    return str(text), meta
+
+
 def unwrap_output(output):
-    """(text, meta) for CLIs that print one JSON result object (claude / agy with
-    --output-format json); (output, {}) for anything else."""
+    """(text, meta) for CLIs that print JSON: one result object (claude, agy with
+    --output-format json) or an event stream (agy with stream-json); (output, {}) otherwise."""
+    events, other = stream_events(output)
+    if events is not None:
+        return unwrap_stream(events, other)
     stripped = output.strip()
     found, rest = None, stripped
     if stripped.startswith("{"):
@@ -956,14 +1031,7 @@ def unwrap_output(output):
         meta = {"session": found.get("session_id"), "tokens": tokens, "is_error": err,
                 "cost": found.get("total_cost_usd"), "turns": found.get("num_turns")}
     elif "response" in found and "conversation_id" in found:  # agy
-        text = found.get("response") or ""
-        u = found.get("usage") or {}
-        meta = {"session": found.get("conversation_id"), "is_error": found.get("status") != "SUCCESS",
-                "tokens": {"in": u.get("input_tokens") or 0, "cached": u.get("cache_read_tokens") or 0,
-                           "out": (u.get("output_tokens") or 0) + (u.get("thinking_tokens") or 0)},
-                "turns": found.get("num_turns")}
-        if meta["is_error"] and not text:
-            text = json.dumps(found)
+        text, meta = agy_result(found)
     else:
         return output, {}
     return ((rest.strip() + "\n" if rest.strip() else "") + str(text)), meta
@@ -988,6 +1056,26 @@ def quota_snapshot(proj, agent_name):
 
 
 IDLE_MARK = "[orchestrator] IDLE"
+
+
+def last_activity(logfile):
+    """A short description of the agent's last output line, for the IDLE diagnostic."""
+    with open(logfile, "rb") as f:
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - 8192))
+        lines = [l for l in f.read().decode("utf-8", "replace").splitlines() if l.strip()]
+    if not lines or lines[-1] == "--- OUTPUT ---":
+        return "nothing since it started"
+    last = lines[-1].strip()
+    try:
+        ev = json.loads(last)
+    except ValueError:
+        return last[:200]
+    step = ev.get("step_update") if isinstance(ev, dict) else None
+    if not step:
+        return f"{ev.get('event', 'event') if isinstance(ev, dict) else 'event'} event"
+    what = step.get("tool_name") or step.get("step_type") or "step"
+    return f"step {step.get('step_index')}: {what} ({str(step.get('state', '')).lower()})"
 
 
 def run_agent(proj, agent_name, prompt, label, role="builder"):
@@ -1034,7 +1122,10 @@ def run_agent(proj, agent_name, prompt, label, role="builder"):
                     break
                 if idle and now() - quiet_since >= idle:
                     kill_group(proc)
-                    lf.write(f"\n{IDLE_MARK}\n")
+                    lf.flush()
+                    lf.write(f"\n{IDLE_MARK}: no output for {int(now() - quiet_since) // 60} min "
+                             f"({int(now() - started) // 60} min into the call); "
+                             f"last: {last_activity(logfile)}\n")
                     code = -9
                     break
                 try:
@@ -1120,7 +1211,8 @@ def usage_summary(proj, since=None):
             bits.append(f"{a['limits']} limit hit(s)")
         lines.append(f"  {agent}: " + ", ".join(bits))
         for label, used in a["quota"].items():
-            lines.append(f"      quota used: {label}: {used} percentage points")
+            name = re.sub(r"\s*remaining\s*:?\s*$", "", label, flags=re.I).rstrip(" :")
+            lines.append(f"      quota used: {name}: {used} percentage points")
     lines.append("By pass:")
     for u in usage[-30:]:
         tok = u.get("tokens")
@@ -1181,10 +1273,13 @@ TIMEOUT_NOTE = ("NOTE: your previous attempt at this task was stopped because it
                 "most likely while waiting on long commands such as the full test suite. Run only "
                 "the tests and checks relevant to what you change; the orchestrator runs the full "
                 "verification itself when you finish. Report before you run out of time.\n\n")
-IDLE_NOTE = ("NOTE: your previous attempt at this task was stopped because it printed nothing for "
-             "{minutes} minutes, most likely while waiting on subagents or background tasks that "
-             "never finished. Do the work yourself, step by step, rather than waiting on "
-             "background work, and keep going until you can report.\n\n")
+IDLE_NOTE = ("NOTE: your previous attempt at this task was stopped because it showed no activity "
+             "(no steps or tool calls) for {minutes} minutes, most likely while waiting on "
+             "subagents or background tasks that never finished. Work already on disk is kept: "
+             "check orchestrator/STATUS.md and git status, then carry on from there. Do the work "
+             "yourself, step by step, rather than waiting on background work; run commands in the "
+             "foreground with a time limit; keep STATUS.md updated as each task finishes; and "
+             "keep going until you can report.\n\n")
 
 
 def call_role(proj, role, prompt, label, report_path):
@@ -1263,7 +1358,7 @@ def call_role(proj, role, prompt, label, report_path):
         elif timed_out:
             why = f"timed out after {proj.cfg['agent_timeout_minutes']} min"
         elif went_idle:
-            why = f"printed nothing for {proj.cfg['agent_idle_minutes']} min"
+            why = f"no activity for {proj.cfg['agent_idle_minutes']} min"
         else:
             why = f"exit {code}" if kind == "error" else "no report produced"
         proj.event(f"{agent} {label} failed ({why}), attempt {failures}")
@@ -2455,6 +2550,10 @@ def doctor_text(proj):
             bits.append("lighter model for " + ("fix passes" if role == "builder" else "follow-up reviews"))
         if spec.get("progress_output") and cfg.get("agent_idle_minutes"):
             bits.append(f"stopped after {cfg['agent_idle_minutes']} min without output")
+            cmds = [spec.get(k) for k in ("cmd", "review_cmd", "fix_cmd", "followup_review_cmd")]
+            if any(c and c[0] == "agy" and "stream-json" not in c for c in cmds):
+                bits.append("WARNING: an agy command lacks --output-format stream-json, so tool "
+                            "calls print nothing and a busy agent can look idle")
         return f"{role}: " + "; ".join(bits)
 
     lines += [agent_line("builder"), agent_line("reviewer")]

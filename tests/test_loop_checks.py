@@ -207,6 +207,65 @@ class TestUnwrap(unittest.TestCase):
     def test_plain_text_untouched(self):
         self.assertEqual(o.unwrap_output("hello\n{\"summary\": 1}"), ("hello\n{\"summary\": 1}", {}))
 
+    def test_unwraps_agy_stream_json(self):
+        ev = lambda e, **kw: json.dumps({"event": e, **kw})
+        step = lambda i, **kw: ev("step_update", step_update={"conversation_id": "c9",
+                                                             "step_index": i, **kw})
+        out = "\n".join([
+            ev("init", conversation_id="c9", init={"cwd": "/x"}),
+            step(1, state="DONE", step_type="agent_response",
+                 usage={"input_tokens": 100, "output_tokens": 5, "cache_read_tokens": 50}),
+            step(2, state="ACTIVE", step_type="tool", tool_name="read_file"),
+            step(3, state="ACTIVE", step_type="agent_response", text_delta="All "),
+            ev("result", result={"conversation_id": "c9", "status": "SUCCESS",
+                                 "response": "All done\n", "num_turns": 2,
+                                 "usage": {"input_tokens": 300, "output_tokens": 20,
+                                           "thinking_tokens": 4, "cache_read_tokens": 700}})])
+        text, meta = o.unwrap_output(out + "\n")
+        self.assertEqual(text, "All done\n")
+        self.assertEqual(meta["session"], "c9")
+        self.assertFalse(meta["is_error"])
+        self.assertEqual(meta["tokens"], {"in": 1000, "cached": 700, "out": 24})
+
+        # stopped before the result: what it said so far, stderr lines kept for classifying
+        cut = "\n".join(out.splitlines()[:4]) + "\nerror: interrupted\n\n[orchestrator] IDLE: x\n"
+        text, meta = o.unwrap_output(cut)
+        self.assertFalse(meta["is_error"])  # no result event: the exit code decides
+        self.assertEqual(meta["session"], "c9")
+        self.assertEqual(meta["tokens"], {"in": 150, "cached": 50, "out": 5})
+        self.assertIn("error: interrupted", text)
+        self.assertIn(o.IDLE_MARK, text)
+        self.assertTrue(text.endswith("All "))
+
+        # a limit message on stderr survives unwrapping, so it is still classified as a limit
+        failed = "\n".join([ev("init", conversation_id="c9"),
+                            "error: Individual quota reached. Resets in 1h2m3s.",
+                            ev("result", result={"conversation_id": "c9", "status": "ERROR",
+                                                 "response": ""})])
+        text, meta = o.unwrap_output(failed)
+        self.assertTrue(meta["is_error"])
+        self.assertIn("Resets in 1h2m3s", text)
+
+        # an error result with partial text keeps its error details
+        partial = ev("result", result={"conversation_id": "c9", "status": "ERROR",
+                                       "response": "half", "error": "quota exhausted"})
+        text, meta = o.unwrap_output(partial)
+        self.assertIn("quota exhausted", text)
+        self.assertTrue(text.endswith("half"))
+
+        # progress events of a new kind don't leak into the text; error events do
+        noisy = "\n".join([ev("heartbeat", heartbeat={"n": 1}),
+                           ev("error", error={"message": "rate limit hit"}),
+                           ev("result", result={"conversation_id": "c9", "status": "SUCCESS",
+                                                "response": "fine"})])
+        text, _ = o.unwrap_output(noisy)
+        self.assertNotIn("heartbeat", text)
+        self.assertIn("rate limit hit", text)
+
+        # a plain report line that happens to have an "event" key isn't a stream
+        plain = 'report\n{"event": "launch", "summary": "x"}'
+        self.assertEqual(o.unwrap_output(plain), (plain, {}))
+
 
 class TestResetTimes(unittest.TestCase):
     def test_durations(self):
@@ -230,8 +289,33 @@ class TestWatchdog(LoopBase):
         self.plan("B", [CLEAN])
         st = self.run_it()
         self.assertEqual(st["status"], "done")
-        self.assertIn("printed nothing for 0.01 min", json.dumps(st["history"]))
-        self.assertIn("printed nothing for 0.01 minutes", calls(self.prompts("A"))[1])
+        self.assertIn("no activity for 0.01 min", json.dumps(st["history"]))
+        self.assertIn("no activity (no steps or tool calls) for 0.01 minutes",
+                      calls(self.prompts("A"))[1])
+        first = sorted((self.root / "orchestrator" / "local" / "logs").glob("r01-implement-A-*"))[0]
+        self.assertRegex(first.read_text(), r"\[orchestrator\] IDLE: no output for \d+ min "
+                         r"\(\d+ min into the call\); last: working\.\.\.")
+
+    def test_agent_printing_tool_calls_is_not_stopped(self):
+        cfg = json.loads((self.root / "orchestrator" / "config.json").read_text())
+        cfg["agents"]["A"]["progress_output"] = True
+        cfg.update(agent_idle_minutes=0.02, agent_poll_seconds=0.1)  # 1.2 s
+        self.config(cfg)
+        self.plan("A", [{**OK_BUILD, "ticks": [0.2, 15]}])  # 3 s in all, never quiet 1.2 s
+        self.plan("B", [CLEAN])
+        st = self.run_it()
+        self.assertEqual(st["status"], "done")
+        self.assertEqual(len(calls(self.prompts("A"))), 1)
+
+    def test_last_activity_names_the_last_step(self):
+        log = self.root / "x.log"
+        log.write_text("$ agy\n\n--- PROMPT ---\nhi\n\n--- OUTPUT ---\n")
+        self.assertEqual(o.last_activity(log), "nothing since it started")
+        with open(log, "a") as f:
+            f.write(json.dumps({"event": "step_update", "step_update": {
+                "step_index": 7, "state": "ACTIVE", "step_type": "tool",
+                "tool_name": "run_command"}}) + "\n")
+        self.assertEqual(o.last_activity(log), "step 7: run_command (active)")
 
     def test_quiet_agents_are_not_watched(self):
         self.cfg(agent_idle_minutes=0.01, agent_poll_seconds=0.1)
@@ -281,6 +365,23 @@ class TestDoctor(LoopBase):
         self.assertIn("test runners seen in verify: vitest", text)
         self.assertIn("rerun of failed tests (up to 5): automatic for vitest", text)
         self.assertIn("coverage of changed lines: no coverage report found", text)
+
+    def test_doctor_warns_when_agy_lacks_stream_json(self):
+        cfg = json.loads((self.root / "orchestrator" / "config.json").read_text())
+        cfg["agents"]["A"].update(progress_output=True, cmd=["agy", "-p", "{prompt}"])
+        self.config(cfg)
+        self.assertIn("lacks --output-format stream-json", o.doctor_text(o.Project(self.root)))
+        cfg["agents"]["A"]["cmd"] = ["agy", "--output-format", "stream-json", "-p", "{prompt}"]
+        self.config(cfg)
+        self.assertNotIn("stream-json", o.doctor_text(o.Project(self.root)))
+
+    def test_quota_lines_say_points_used(self):
+        p = o.Project(self.root)
+        p.state["usage"] = [{"t": 1, "round": 1, "agent": "agy", "role": "builder",
+                             "label": "implement", "secs": 60, "exit": 0, "kind": None,
+                             "quota": {"Gemini Models Five Hour Limit Remaining": [60, 19]}}]
+        text = o.usage_summary(p)
+        self.assertIn("quota used: Gemini Models Five Hour Limit: 41 percentage points", text)
 
 
 if __name__ == "__main__":

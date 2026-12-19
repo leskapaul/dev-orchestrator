@@ -295,8 +295,8 @@ email) lists what's active for a project and what to install or configure for th
 too slow for every round) run once, and their output goes in the done email. That email also
 has the usage summary.
 
-**Usage:** every agent call is logged with its duration. Agents with JSON output (`claude`)
-add tokens and the API list-price equivalent. Agents with a `usage_cmd` (agy: `agy usage`) get
+**Usage:** every agent call is logged with its duration. Agents with JSON output add tokens
+(`claude` also the API list-price equivalent; agy reports tokens through stream-json). Agents with a `usage_cmd` (agy: `agy usage`) get
 their quota percentages recorded before and after each call, so you can see what each pass
 cost. `status` and the done email summarise it per agent and per pass.
 
@@ -323,9 +323,15 @@ When an agent's output matches `limit_patterns` (usage limit, 429, quota, ...), 
 
 **Hung agents:** agents that print as they work (`progress_output`: agy, agy-claude) are
 stopped after `agent_idle_minutes` (30) without printing anything, rather than running into
-`agent_timeout_minutes`. The retry is told to work step by step instead of waiting on
-subagents or background tasks. Claude prints nothing until it finishes, so for it only the
-timeout applies.
+`agent_timeout_minutes`. agy runs with `--output-format stream-json`, which prints a line for
+every step and tool call. Without it, agy prints only its occasional messages, and a builder
+busy editing files looks idle; `doctor` warns if a project's agy command drops the flag. The
+log's IDLE line says how long the agent had been quiet and what it was last doing (for
+example `step 41: run_command (active)`). The retry is told to carry on from the work
+already on disk, step by step, instead of waiting on subagents or background tasks. A single
+foreground command that runs longer than `agent_idle_minutes` is also stopped, so keep the
+setting above your longest test run. Claude prints nothing until it finishes, so for it only
+the timeout applies.
 
 Auth failures (401, expired OAuth token, "please login") email you and retry every
 `auth_retry_minutes`. Log in again in a terminal and it carries on by itself. This matters
@@ -358,7 +364,7 @@ failure. Check `orchestrator/local/logs/` for the real text and add a pattern to
 | `fallbacks` | claude, agy → agy-claude, then `@other` | stand-ins per agent, in order; `@other` is the other role's agent; `[]`: none; agents not listed fall back to `@other` |
 | `agents.<name>.fix_cmd` | Sonnet for claude, agy-claude | used instead of `cmd` for fix passes once there has been a review; when a review repeats an earlier finding, or verify fails twice running, the full `cmd` takes over |
 | `agents.<name>.followup_review_cmd` | Sonnet for claude, agy-claude | used instead of `review_cmd` for follow-up reviews, with the same step back |
-| `agents.<name>.progress_output` | agy, agy-claude | the CLI prints while working, so `agent_idle_minutes` applies |
+| `agents.<name>.progress_output` | agy, agy-claude | the CLI prints while working, tool calls included, so `agent_idle_minutes` applies |
 | `agents.<name>.usage_cmd` | `agy usage` for agy, agy-claude | prints quota lines ending in `NN%`; recorded before and after each call |
 | `agents.<name>.resume_args` | `--resume {session}` for claude | how to continue a session (see `resume_builder_session`) |
 | `agents.<name>.env` | none | extra environment variables for that agent |
@@ -387,8 +393,8 @@ failure. Check `orchestrator/local/logs/` for the real text and add a pattern to
 Default agent commands:
 ```json
 "claude": {"cmd": ["claude", "-p", "{prompt}", "--dangerously-skip-permissions", "--output-format", "json"]},
-"agy":    {"cmd": ["agy", "--dangerously-skip-permissions", "-p", "{prompt}"]},
-"agy-claude": {"cmd": ["agy", "--model", "claude-opus-5-5-high", "--dangerously-skip-permissions", "-p", "{prompt}"]}
+"agy":    {"cmd": ["agy", "--dangerously-skip-permissions", "--output-format", "stream-json", "-p", "{prompt}"]},
+"agy-claude": {"cmd": ["agy", "--model", "claude-opus-5-5-high", "--dangerously-skip-permissions", "--output-format", "stream-json", "-p", "{prompt}"]}
 ```
 Each also has a read-only `review_cmd`. `claude` and `agy-claude` also have Sonnet versions
 for fix passes and follow-up reviews (`fix_cmd`, `followup_review_cmd`). `agy` (Gemini) has

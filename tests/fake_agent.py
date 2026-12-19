@@ -2,7 +2,8 @@
 """Scripted stand-in for a coding agent CLI.
 usage: fake_agent.py <name> <prompt>
 Reads .fake/<name>.json (a list of steps) from the cwd; each call consumes the next step:
-  {"exit": 0, "say": "text", "report": {...}, "write": {"path": "content"}}
+  {"exit": 0, "say": "text", "report": {...}, "write": {"path": "content"},
+   "sleep": secs, "ticks": [every_secs, count]}  (ticks print agy-style stream events)
 Every prompt is appended to .fake/<name>.prompts for assertions.
 """
 import json, re, sys
@@ -25,6 +26,14 @@ if "sleep" in step:
     import time
     print("working...", flush=True)
     time.sleep(step["sleep"])
+if "ticks" in step:
+    import time
+    every, count = step["ticks"]
+    for i in range(count):
+        print(json.dumps({"event": "step_update", "step_update": {
+            "step_index": i, "state": "DONE", "step_type": "tool", "tool_name": "edit_file"}}),
+            flush=True)
+        time.sleep(every)
 say = step.get("say", "ok")
 if "report" in step:
     m = re.search(r"report to `(orchestrator/local/out/[^`]+\.json)`", prompt)

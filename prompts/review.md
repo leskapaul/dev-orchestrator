@@ -14,7 +14,9 @@ Judge the work against orchestrator/SPEC.md, especially its verification criteri
 - spec requirements that are missing, wrong, or only partly done
 - correctness bugs, unhandled edge cases, error handling, security problems
 - tests that don't actually verify what the spec asks for (weak, tautological, missing)
-- verification failures: see `{{verify_path}}`
+- new end-to-end/browser tests that a unit or integration test could replace, or that have no justification (a comment above the test saying what browser wiring it proves). The fix is to move the check to the cheaper layer. An end-to-end test justified by browser wiring is not a finding, nor is one orchestrator/SPEC.md asks for.
+- logic added or changed in this work that is tested only through the browser because it was left inside UI code instead of a testable function
+{{verify_line}}
 
 {{verify_block}}
 
@@ -23,6 +25,7 @@ Judge the work against orchestrator/SPEC.md, especially its verification criteri
 Rules:
 - Report only issues you are confident are real and worth fixing. Style nits and speculative "could be nicer" items don't count. If the work meets the spec and you find nothing substantive, return an empty findings list. That is the expected outcome once the work is good.
 - Mark a finding "ambiguous": true when the right fix is a judgement call the human should make (e.g. it trades off against another goal, changes scope, or orchestrator/SPEC.md is silent or contradictory). Then put a self-contained question in "question", with the options.
+- Test-layer findings (the two items above) are usually "low" or "medium", never "high" on their own.
 - Give each finding a short, stable title so repeated findings can be recognised across rounds.
 
 Your final message must be your JSON report, inside a ```json fenced block, in exactly this shape:

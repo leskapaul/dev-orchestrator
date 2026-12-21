@@ -1,0 +1,5 @@
+TEST LAYERS: for each requirement, write the cheapest test that actually proves it.
+- Unit tests for logic. Put the logic in plain functions so it can be tested without a browser, server or database.
+- Integration tests (real database or service, no browser) for server rules, persistence, transactions, permissions and API contracts.
+- End-to-end/browser tests only when the risk is the browser wiring itself: whether the UI, client state, network and server connect correctly (e.g. an offline -> queue -> reconnect -> UI flow, or a real sign-in). Then add one scenario at one viewport unless layout is the point, and set up its state through the API or fixtures rather than clicking through unrelated screens.
+Prefer extending an existing end-to-end test over adding a new one. If orchestrator/SPEC.md says no new end-to-end tests, add none; if it sets a different testing approach, it overrides this. Any new end-to-end test needs a one-line justification (what browser wiring it proves that a cheaper test can't): put it in a comment above the test and in orchestrator/STATUS.md.

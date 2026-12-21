@@ -154,7 +154,16 @@ rerun `run`, which notices answered questions and does a fix pass + review.
    - *Must not change*: behaviour, APIs, data and files that must stay as they are. This matters
      more on an existing project, where a reviewer flags anything that looks improvable.
    - *Verification*: "the existing suite still passes" plus the new tests you expect. Golden
-     examples (inputs with expected outputs) work well.
+     examples (inputs with expected outputs) work well. Name the test layer that proves each
+     requirement (unit, integration or end-to-end), and justify any new end-to-end test or
+     say "no new E2E". The builder prompts tell agents to use the cheapest layer that proves
+     a requirement (`prompts/test-layers.md`), and the reviewer flags unjustified end-to-end
+     tests; a project's own test conventions (runners, helpers, how slow
+     the suite is) belong in its `AGENTS.md`.
+   - *Background documents* (earlier reviews, critiques, plans): fold what matters into the
+     spec rather than pointing at them. Builders read the documents the spec tells them to
+     read, and documents it only cites as history only for a missing detail; everything an agent reads stays in its
+     context, and is paid for again on every later step.
    - *Out of scope*.
 5. **Project settings** in `orchestrator/config.json`:
    - set `verify_cmd` to the project's real test command (e.g. `npm test -- --run`) instead

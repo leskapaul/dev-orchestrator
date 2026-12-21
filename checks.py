@@ -545,3 +545,49 @@ def coverage_summary(cov, changed, max_files=25):
                  "loaded them, or they are only exercised by tests without coverage, such as "
                  "E2E): " + ", ".join(absent[:20]) + (" ..." if len(absent) > 20 else ""))
     return head + ("\n" + body if body.strip() else "")
+
+
+# ---------------------------------------------------------------- condensing verify output
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+KEEP_WORDS = re.compile(r"error|fail|panic|exception|assert|traceback|timeout|✗|×|✘", re.I)
+
+
+def shape(line):
+    """A line with its quoted strings and numbers blanked, so similar lines compare equal."""
+    line = re.sub(r"'[^']*'|\"[^\"]*\"|`[^`]*`", "S", line)
+    return re.sub(r"\d+", "N", line).strip()
+
+
+def condense_output(text, min_repeats=3, max_period=12):
+    """Strip colour codes and collapse runs of repeated, similar lines or blocks (log noise
+    such as a database NOTICE printed once per migration). Lines mentioning errors or
+    failures collapse only into exact repeats, so no distinct failure is hidden. Returns
+    (text, lines removed). Linear in practice: a run is skipped as a whole once collapsed."""
+    lines = ANSI.sub("", text).replace("\r\n", "\n").split("\n")
+    keep = [bool(KEEP_WORDS.search(l)) for l in lines]
+    # lines mentioning failures only ever match exact copies of themselves
+    shapes = [l.strip() if k else shape(l) for l, k in zip(lines, keep)]
+    out, removed, i, n = [], 0, 0, len(lines)
+    while i < n:
+        best = None
+        for k in range(1, max_period + 1):
+            if i + k * min_repeats > n or not any(shapes[i:i + k]):
+                continue
+            block, reps = shapes[i:i + k], 1
+            while shapes[i + reps * k:i + (reps + 1) * k] == block:
+                reps += 1
+            if reps >= min_repeats:
+                best = (k, reps)
+                break
+        if best:
+            k, reps = best
+            out.extend(lines[i:i + k])
+            out.append(f"[orchestrator] ... {reps - 1} more similar "
+                       + (f"line(s)" if k == 1 else f"block(s) of {k} lines") + " omitted")
+            removed += (reps - 1) * k
+            i += reps * k
+        else:
+            out.append(lines[i])
+            i += 1
+    return "\n".join(out), removed

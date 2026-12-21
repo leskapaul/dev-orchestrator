@@ -270,6 +270,8 @@ def render(template_name, **vars_):
     """One pass, so text substituted in (a diff, an answer) is never itself substituted."""
     vars_.setdefault("terminal", TERMINAL_SLOT)
     text = (PROMPTS / template_name).read_text()
+    if "{{test_layers}}" in text:  # shared by the builder prompts
+        vars_.setdefault("test_layers", (PROMPTS / "test-layers.md").read_text().strip())
     return re.sub(r"\{\{(\w+)\}\}",
                   lambda m: str(vars_[m.group(1)]) if m.group(1) in vars_ else m.group(0), text)
 
@@ -1457,7 +1459,8 @@ def run_gate(proj):
     sout, scode = run_shell(proj, gate, what="standards")
     verdict = "" if scode == 0 else (f"[orchestrator] FAIL: {CS_PACKAGE} gate failed; "
                                      "the tests passed but the code standards did not.\n")
-    return f"\n\n$ {gate}\nexit={scode}\n{verdict}\n{sout[-50000:]}", scode
+    shown = checks.condense_output(sout[-2_000_000:])[0]
+    return f"\n\n$ {gate}\nexit={scode}\n{verdict}\n{shown[-50000:]}", scode
 
 
 def gate_needed(proj, cmd):
@@ -1490,7 +1493,13 @@ def run_verify(proj):
         if found:
             listed = (f"[orchestrator] FAILED TESTS ({len(found)}, from the {source}; the full "
                       f"output follows):\n{checks.failure_list(found)}\n\n")
-    text = f"$ {cmd}\nexit={code}\n{note}{listed}\n{out[-50000:]}"
+    shown, removed = checks.condense_output(out[-2_000_000:])  # only the tail is kept anyway
+    if removed:
+        full = path.with_name(path.stem + "-full.txt")
+        full.write_text(f"$ {cmd}\nexit={code}\n\n{out}")
+        note += (f"[orchestrator] colour codes stripped and {removed} repeated line(s) of log "
+                 f"noise collapsed; the raw output is in {proj.rel(full)}\n")
+    text = f"$ {cmd}\nexit={code}\n{note}{listed}\n{shown[-50000:]}"
     if code == 0 and gate_needed(proj, cmd):
         # zero-test detection above only ever sees the test command's own output
         gate_text, scode = run_gate(proj)
@@ -1680,6 +1689,20 @@ def verify_block(proj, role):
 INADEQUATE = "Verify command inadequate"
 
 
+def verify_input(proj, path):
+    """The fix prompt's line about last round's verify output. When it passed there is
+    nothing in it to fix, so the builder is told not to spend context reading it."""
+    passed = proj.state.get("verify_passed")
+    if not path.exists() or passed is None:
+        return "Verification output: none (no verify command ran last round)."
+    if passed is False:
+        return (f"`{proj.rel(path)}`: output of the project's verification command from the "
+                "previous round. It FAILED; the failures are listed below when they could be "
+                "parsed, so read the file only for detail you need.")
+    return (f"`{proj.rel(path)}`: verification PASSED last round, so there is nothing in its "
+            "output to fix. Don't read it unless a finding refers to it.")
+
+
 def phase_build(proj, kind):
     r = proj.state["round"]
     report_path = proj.out / f"{kind}-r{r:02d}.json"
@@ -1699,7 +1722,7 @@ def phase_build(proj, kind):
         review_ref = "(none)"
     prompt = render(f"{kind}.md", round=r, report_path=proj.rel(report_path),
                     review_path=review_ref,
-                    verify_path=proj.rel(prev_verify) if prev_verify.exists() else "(none)",
+                    verify_input=verify_input(proj, prev_verify),
                     answers=answers_block(answered), verify_block=verify_block(proj, "builder"),
                     standards_block=standards_block(proj, "builder", kind),
                     failures=failures_block(proj),
@@ -2172,12 +2195,23 @@ def failures_block(proj):
             + checks.failure_list(fails))
 
 
+def review_verify_line(proj, path):
+    passed = proj.state.get("verify_passed")
+    if passed is None:
+        return "- no verification command ran, so check that the tests the spec asks for exist"
+    if passed is False:
+        return f"- verification failures: see `{proj.rel(path)}`"
+    return (f"- verification passed; `{proj.rel(path)}` has its output if you need to check "
+            "which tests ran (e.g. that new tests were picked up)")
+
+
 def phase_review(proj):
     r = proj.state["round"]
     report_path = proj.out / f"review-r{r:02d}.json"
     verify_path = proj.out / f"verify-r{r:02d}.txt"
     prompt = render("review.md", round=r, report_path=proj.rel(report_path),
-                    verify_path=proj.rel(verify_path), verify_block=verify_block(proj, "reviewer"),
+                    verify_line=review_verify_line(proj, verify_path),
+                    verify_block=verify_block(proj, "reviewer"),
                     standards_block=standards_block(proj, "reviewer"),
                     changes=changes_block(proj), checks=checks_block(proj),
                     directive=proj.cfg.get("directive") or "")

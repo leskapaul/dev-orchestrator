@@ -60,6 +60,94 @@ class TestFailedTests(LoopBase):
         self.assertIn("assert 1 == 2", fix_prompt)
 
 
+class TestTokenTrims(LoopBase):
+    def test_fix_after_a_passing_verify_is_told_not_to_read_it(self):
+        self.cfg(verify_cmd="true", fail_on_zero_tests=False)
+        self.plan("A", [OK_BUILD, FIXED])
+        self.plan("B", [BUG, CLEAN])
+        self.assertEqual(self.run_it()["status"], "done")
+        fix = calls(self.prompts("A"))[1]
+        self.assertIn("verification PASSED last round, so there is nothing in its output to fix", fix)
+        review = calls(self.prompts("B"))[0]
+        self.assertIn("verification passed; `orchestrator/local/out/verify-r01.txt` has its output", review)
+
+    def test_fix_after_a_failing_verify_points_at_it(self):
+        self.cfg(verify_cmd="test -f passed.flag", fail_on_zero_tests=False, rerun_failed_cmd=False)
+        self.plan("A", [OK_BUILD, {**OK_BUILD, "write": {"passed.flag": "1"}}])
+        self.plan("B", [CLEAN])
+        self.assertEqual(self.run_it()["status"], "done")
+        fix = calls(self.prompts("A"))[1]
+        self.assertIn("`orchestrator/local/out/verify-r01.txt`: output of the project's verification "
+                      "command from the previous round. It FAILED", fix)
+
+    def test_verify_output_is_condensed_and_the_raw_kept(self):
+        noise = "".join(f"{{\n  severity: 'NOTICE',\n  message: 'relation x{i} exists, skipping'\n}}\n"
+                        for i in range(20))
+        self.script("t.py", f"print({noise!r}, end=''); print('\\x1b[32m✓ 3 passed\\x1b[0m')")
+        self.cfg(verify_cmd=f"{PY} t.py", fail_on_zero_tests=False)
+        p = o.Project(self.root)
+        p.out.mkdir(parents=True, exist_ok=True)
+        ok, path = o.run_verify(p)
+        self.assertTrue(ok)
+        text = path.read_text()
+        self.assertIn("19 more similar block(s) of 4 lines omitted", text)
+        self.assertIn("✓ 3 passed", text)
+        self.assertNotIn("\x1b[", text)
+        self.assertIn("raw output is in orchestrator/local/out/verify-r01-full.txt", text)
+        self.assertIn("relation x19", (p.out / "verify-r01-full.txt").read_text())
+
+    def test_prompts_carry_the_test_layer_rule(self):
+        self.plan("A", [OK_BUILD, FIXED])
+        self.plan("B", [BUG, CLEAN])
+        self.run_it()
+        implement, fix = calls(self.prompts("A"))
+        for prompt in (implement, fix):
+            self.assertIn("TEST LAYERS: for each requirement, write the cheapest test", prompt)
+            self.assertIn("one-line justification", prompt)
+        self.assertIn("3. TEST LAYERS:", implement)
+        self.assertIn("Read the documents it tells you to read", implement)
+        self.assertIn("follow the TEST LAYERS rule above", fix)
+        self.assertIn("new end-to-end/browser tests that a unit or integration test could replace",
+                      calls(self.prompts("B"))[0])
+        self.assertIn('never "high" on their own', calls(self.prompts("B"))[0])
+        self.assertIn("test layer that proves it",
+                      (o.TEMPLATES / "SPEC.md").read_text())
+
+
+class TestCondense(unittest.TestCase):
+    def test_collapses_similar_lines_but_never_failures(self):
+        from checks import condense_output
+        lines = [f"ok {i} item" for i in range(10)]
+        text, removed = condense_output("\n".join(["start"] + lines + ["end"]))
+        self.assertEqual(removed, 9)
+        self.assertIn("ok 0 item\n[orchestrator] ... 9 more similar line(s) omitted\nend", text)
+        fails = "\n".join(f"FAIL test {i}" for i in range(10))
+        self.assertEqual(condense_output(fails), (fails, 0))
+        self.assertEqual(condense_output("a\nb\nc"), ("a\nb\nc", 0))
+        # exact repeats of an error line collapse; the count says how many
+        text, removed = condense_output("\n".join(["Error: ECONNREFUSED"] * 5 + ["done"]))
+        self.assertEqual(text, "Error: ECONNREFUSED\n[orchestrator] ... 4 more similar line(s) "
+                               "omitted\ndone")
+
+    def test_long_repeats_are_fast(self):
+        import time
+        from checks import condense_output
+        big = "\n".join(["Error: ECONNREFUSED 127.0.0.1:5432"] * 50000
+                        + [f"warn {i} 'x{i}'" for i in range(50000)])
+        t0 = time.monotonic()
+        text, removed = condense_output(big)
+        self.assertLess(time.monotonic() - t0, 10)
+        self.assertEqual(removed, 99998)
+
+    def test_no_verify_command_is_not_called_a_pass(self):
+        p = type("P", (), {"state": {"verify_passed": None}, "rel": staticmethod(str)})()
+        path = Path(__file__)
+        self.assertIn("no verify command ran", o.verify_input(p, path))
+        self.assertIn("no verification command ran", o.review_verify_line(p, path))
+        p.state["verify_passed"] = True
+        self.assertIn("PASSED", o.verify_input(p, path))
+
+
 class TestFlakyRerun(LoopBase):
     def test_flaky_test_passes_on_rerun_without_a_fix_pass(self):
         self.script("flaky.py", FLAKY)

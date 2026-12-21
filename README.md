@@ -173,8 +173,10 @@ rerun `run`, which notices answered questions and does a fix pass + review.
    - add `read_dirs` if the spec points at another repo;
    - keep `max_rounds` modest (4–6) at first.
 6. **Secrets in the project** (e.g. a `.env` with real keys): the agents can read them, and so
-   can the services that run them. Add `"Read(./.env)"` to `deny_rules` (Claude only; agy has
-   no deny rules), and where possible keep only development values there.
+   can the services that run them. `"Read(./.env)"` in `deny_rules` keeps Claude's Read tool
+   off it (not its shell, and agy has no deny rules), so keep only development values there. Run `doctor` to see
+   what else on the machine agents could read, and see "Security" for running them as a
+   separate user.
 7. **Commit `orchestrator/SPEC.md` and `orchestrator/config.json`, then run** (see Running). Pick a small,
    well-defined change for the first try.
 
@@ -395,6 +397,9 @@ failure. Check `orchestrator/local/logs/` for the real text and add a pattern to
 | `readonly_reviewer` | true | reviewer uses the agent's `review_cmd` |
 | `review_allow_commands` | git diff/log/show/status, ls, cat, grep, … | read-only commands agy's reviewer may run |
 | `deny_rules` | sudo + secrets folder | Claude Code deny rules for the project |
+| `scrub_env` | true | remove secret-looking environment variables before running agents and verify (README "Security") |
+| `env_passthrough` | `[]` | variable names or globs to keep anyway (e.g. `"STRIPE_TEST_*"`) |
+| `block_git_push` | true | make every `git push` from agents and verify fail; hide `gh`'s stored login |
 | `code_standards`, `code_standards_spec`, `protect_standards` | `"auto"`, v0.1.0, `"auto"` | see "Code standards" |
 | `notify.reply_by_email` | true | read email replies over IMAP |
 | `notify.imap_folder` | `[Gmail]/All Mail` | folder searched for replies |
@@ -455,11 +460,117 @@ set `notify.imap_folder`. If the folder doesn't exist, it falls back to `INBOX`.
   Add only what you'd never want run, using
   [Claude Code permission rule syntax](https://code.claude.com/docs/en/settings#permission-settings).
 
-## Safety
+## Security
 
-Unattended runs need the agents to skip permission prompts, so they can run any command in the
-project directory. Use a dedicated project directory, keep secrets out of it, and ideally run
-it in a VM, a container or a separate macOS user. `git` commits per phase are the undo button.
+Unattended runs need the agents to skip permission prompts. Each agent, and the verify
+command, runs as the user that started `orchestrate.py`, so it can do anything that user can.
+What can go wrong:
+1. **A mistake**: an agent deletes or rewrites something outside the project (another repo, a
+   config folder).
+2. **Prompt injection**: an agent reads something written to manipulate it (a dependency's
+   README, a web page, a test fixture, an issue) and is talked into sending out whatever it
+   can read: SSH keys, cloud credentials, tokens, browser data.
+3. **A malicious package**: `npm install` (or pip, cargo, ...) runs install scripts with that
+   user's rights.
+
+Prompts and Claude's deny rules help with 1, but only the operating system can stop 2 and 3.
+
+**Built in, on by default:**
+- **Secret-looking environment variables are removed** (`scrub_env`) from what agents and verify
+  get: names with a `_`-separated part such as TOKEN, SECRET, PASSWORD, KEY, CREDENTIALS, PAT,
+  AUTH or COOKIE (`GITHUB_TOKEN`, `AWS_ACCESS_KEY_ID`, `STRIPE_KEY`, `SSH_AUTH_SOCK`, the SSH
+  agent), but not `GIT_AUTHOR_NAME`, `NEXTAUTH_URL` or `AWS_REGION`. Each agent keeps the
+  variables it logs in with (`auth_env`: `ANTHROPIC_*` and `CLAUDE_*` for claude, `GEMINI_*`
+  and `GOOGLE_API_KEY` for agy; add `"AWS_*"` for Claude on Bedrock). Verify and other project
+  commands get none of them. If a project's tests need one, list it in `env_passthrough`
+  (globs like `"STRIPE_TEST_*"` work). Credentials inside values (`DATABASE_URL` with a
+  password) are not removed, so keep those to development databases.
+- **git push fails** (`block_git_push`) for agents and verify: they get an invalid
+  `push.recurseSubmodules` setting, which only `git push` reads, so every push stops at once
+  ("bad push.recursesubmodules argument") whatever your own git config or flags say, while
+  fetch, pull, commit and the rest work as usual. `gh` is pointed at an empty config folder, so
+  it sees no stored login. The orchestrator itself never pushes. A project whose own tests push
+  to a temporary repo needs those tests to clear `GIT_CONFIG_*`, or `"block_git_push": false`.
+- **`orchestrator/config.json` is off limits to agents**: Claude is denied editing it, and any
+  builder's change to it (agy included) is undone after the pass, with an email. It holds the
+  settings above, and the reviewer's diff leaves `orchestrator/` out.
+- **`doctor` and the "started" email show what agents could reach**: the credential files this
+  user can read (`~/.ssh` private keys, `~/.aws/credentials`, tokens in `~/.npmrc` and other
+  CLI configs, browser profiles), `.env` files and credentials in the project's git remotes,
+  other users' home folders it can open, the other repos next to the project, which variables
+  were removed, and whether push is blocked. The macOS login Keychain isn't inspected; agents
+  can ask it for passwords that git or gh keep there.
+
+These are guardrails, not walls: an agent determined to (or tricked into) undoing them can
+reset its own environment, run git without them, or read files directly. Claude's deny rules
+are the same: `Read(...)` rules stop Claude's Read tool, not `cat` in its shell. For a wall,
+run as a separate user.
+
+### A dedicated macOS user (recommended)
+
+The agents then run with an account that holds nothing of yours: no SSH keys, no cloud
+credentials, no browser sessions, and no access to your files. It costs one more login for
+each agent CLI.
+
+1. **Create a standard (non-admin) user**, e.g. `orch`:
+   ```bash
+   sudo sysadminctl -addUser orch -fullName "Dev Orchestrator" -password -
+   ```
+2. **Close your own home folder to other users.** On macOS every standard user is in the
+   `staff` group, and home folders are group-readable by default, so `orch` could read `~/dev`:
+   ```bash
+   chmod 700 ~
+   ```
+   (Other local users can no longer use your `~/Public` drop box.)
+3. **Log in as `orch` once through the login window** (fast user switching is fine), open
+   Terminal there and set it up:
+   - install the agent CLIs for this user (`claude`, `agy`) and run each once to log in;
+   - copy dev-orchestrator there (`git clone` it);
+   - write `~/.config/dev-orchestrator/config.json` and `secrets.env` as in Setup. Use a
+     dedicated bot mail account: its app password is the one secret this user holds, and
+     agents can read the file (it's removed from their environment, but a shell can `cat` it);
+   - if your tools come from Homebrew, add `eval "$(/opt/homebrew/bin/brew shellenv)"` to
+     `~/.zprofile`, as a new user doesn't have it.
+4. **Give it the project without credentials**, as a git bundle of one branch (not `--all`,
+   which would include stashes and scratch branches). As you:
+   ```bash
+   git -C ~/dev/project bundle create /Users/Shared/project.bundle main
+   ```
+   Then as `orch`: `git clone /Users/Shared/project.bundle ~/dev/project`, and delete the
+   bundle. Don't put a token in a clone URL: it's saved in `.git/config`, where agents read it.
+5. **Check it**: as `orch`, `python3 ~/dev-orchestrator/orchestrate.py doctor ~/dev/project` should
+   show "credentials agents can read: none found", no other users' home folders, and
+   "isolation: nothing sensitive found". The mail secret is listed on its own line.
+6. **Run there**, from `orch`'s own session. It keeps running when you switch back to your
+   account. Note that `localhost` isn't separated between users: services you run there (a
+   database container, a dev server, a debugging port) are reachable from `orch`'s agents too.
+   Give them development data only.
+7. **Bring the work back as a bundle too**, then review and push it yourself. As `orch`:
+   ```bash
+   git -C ~/dev/project bundle create /Users/Shared/project-out.bundle <branch>
+   ```
+   As you:
+   ```bash
+   git fetch /Users/Shared/project-out.bundle <branch>:orch-<branch>
+   ```
+   Don't fetch straight from `orch`'s repository or mark it `safe.directory`: git would then
+   run settings from a `.git/config` that `orch`'s agents can write, as you.
+8. **Close `orch`'s home folder** to other users as well: `chmod 700 /Users/orch` (run as
+   `orch`).
+
+### Containers and VMs
+
+A container (Docker, OrbStack) with the project mounted, and a firewall that only allows the
+agents' APIs and your package registries, is stronger still: it also limits where data can be
+sent. Claude Code's reference devcontainer is a good starting point. Check that every agent
+CLI you use runs on Linux first. A VM (UTM, Tart) gives the most separation and needs the most
+setup. Both need each agent CLI logged in inside them.
+
+### Other habits
+
+Use a dedicated project directory and keep real secrets out of it: only development values
+in `.env` and local config. `git` commits per phase are the
+undo button.
 
 Prompts live in `prompts/` and are plain markdown. Tune them to match how you like
 adversarial passes done.

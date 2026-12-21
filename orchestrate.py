@@ -20,6 +20,7 @@ import secrets
 import datetime as dt
 import hashlib
 import html
+import fnmatch
 import json
 import os
 import re
@@ -62,6 +63,8 @@ DEFAULT_CONFIG = {
                                     "--permission-mode", "dontAsk", "--output-format", "json",
                                     "--model", "sonnet"],
             "resume_args": ["--resume", "{session}"],
+            # variables this agent logs in with, kept for it by scrub_env (never for verify)
+            "auth_env": ["ANTHROPIC_*", "CLAUDE_*"],
         },
         "agy": {
             "cmd": ["agy", "--dangerously-skip-permissions", "--output-format", "stream-json",
@@ -73,6 +76,7 @@ DEFAULT_CONFIG = {
             "progress_output": True,  # stream-json prints a line per step and tool call, so
                                       # agent_idle_minutes applies
             "usage_cmd": ["agy", "usage"],  # quota % remaining, recorded before/after calls
+            "auth_env": ["GEMINI_*", "GOOGLE_API_KEY", "GOOGLE_GENAI_*", "ANTIGRAVITY_*"],
         },
         # agy running a Claude model: Google meters its Claude models separately from Gemini,
         # so this is real extra capacity when `claude` or `agy` (Gemini) is rate-limited.
@@ -89,6 +93,7 @@ DEFAULT_CONFIG = {
                                     "stream-json", "-p", "{prompt}"],
             "progress_output": True,
             "usage_cmd": ["agy", "usage"],
+            "auth_env": ["GEMINI_*", "GOOGLE_API_KEY", "GOOGLE_GENAI_*", "ANTIGRAVITY_*"],
         },
         # Optional per agent:
         #   "fix_cmd": used instead of "cmd" for fix passes (a lighter model; fixes are narrower)
@@ -99,6 +104,8 @@ DEFAULT_CONFIG = {
         #   "usage_cmd": a command printing "... NN%" quota lines, run before and after calls
         #   "resume_args": e.g. ["--resume", "{session}"], for resume_builder_session
         #   "env": extra environment variables for this agent
+        #   "auth_env": names/globs of variables it logs in with, kept for it by scrub_env
+        #     (e.g. add "AWS_*" for Claude on Bedrock); verify never gets them
     },
     # terminal commands a read-only reviewer may run (prefix match; the verify command is
     # added automatically). Used by agents whose review_cmd has {review_settings}.
@@ -111,6 +118,15 @@ DEFAULT_CONFIG = {
     "directive": ("I have --dangerously-skip-permissions enabled, so you MUST not mutate or delete "
                   "any file or resource outside the current directory without my explicit "
                   "approval."),
+    # Environment for agents and verify: variables whose names look like secrets (tokens,
+    # passwords, API keys, cloud credentials, the SSH agent socket) are removed, so a confused
+    # or prompt-injected agent can't use or leak them. List names (or globs like "STRIPE_*")
+    # a project's tests or agents genuinely need in env_passthrough. See README "Security".
+    "scrub_env": True,
+    "env_passthrough": [],
+    # Make every git push from agents and verify fail (fetch still works), and hide gh's
+    # stored login. Agents never need to push; the orchestrator itself never pushes.
+    "block_git_push": True,
     # Claude Code permission deny rules, written to <project>/.claude/settings.local.json before every
     # Claude call. They hold even with --dangerously-skip-permissions. Claude only.
     "deny_rules": ["Bash(sudo:*)", "Read(~/.config/dev-orchestrator/**)",
@@ -255,10 +271,63 @@ def load_secrets():
                 SECRET_KEYS.add(k.strip())
 
 
-def child_env(proj, extra=None):
-    """Environment for agents / verify: everything except the orchestrator's own secrets."""
+# Environment variable names that look like credentials: a "_"-separated part of the name is
+# one of these words (so GITHUB_TOKEN and SSH_AUTH_SOCK match; GIT_AUTHOR_NAME, XAUTHORITY,
+# NEXTAUTH_URL and TOKENIZERS_PARALLELISM don't). KEY catches AWS_ACCESS_KEY_ID, STRIPE_KEY,
+# RAILS_MASTER_KEY, ...; AUTH covers SSH_AUTH_SOCK, the SSH agent, which needs no key file.
+SECRET_WORDS = {"TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWORDS", "PASSWD",
+                "PASSPHRASE", "CREDENTIAL", "CREDENTIALS", "COOKIE", "COOKIES", "PAT", "AUTH",
+                "OAUTH", "KEY", "KEYS", "APIKEY", "PRIVATEKEY", "DSN"}
+NOT_SECRET = {"PWD", "OLDPWD"}
+BLOCKED_PUSH = "push-blocked-by-dev-orchestrator::"
+
+
+def secret_name(name):
+    up = name.upper()
+    if up in NOT_SECRET or up.startswith("GIT_CONFIG_"):  # git's own KEY_n/VALUE_n pairs
+        return False
+    return bool(SECRET_WORDS & set(up.split("_")))
+
+
+def name_in(name, patterns):
+    return any(fnmatch.fnmatchcase(name.upper(), p.upper()) for p in patterns)
+
+
+def scrubbed_names(proj, agent=None, env=None):
+    """Secret-looking names child_env removes (beyond the orchestrator's own secrets, which
+    are always removed). An agent keeps the variables it logs in with (its auth_env)."""
+    if not proj.cfg.get("scrub_env", True):
+        return []
+    env = os.environ if env is None else env
+    keep = list(proj.cfg.get("env_passthrough") or [])
+    if agent:
+        keep += list(proj.cfg["agents"].get(agent, {}).get("auth_env") or [])
+    own = SECRET_KEYS | {proj.cfg["notify"].get("smtp_password_env") or ""}
+    return sorted(k for k in env if k not in own and secret_name(k) and not name_in(k, keep))
+
+
+def child_env(proj, extra=None, agent=None):
+    """Environment for agents (agent=name) and for verify and other project commands
+    (agent=None): without the orchestrator's own secrets, without secret-looking variables
+    (scrub_env; an agent keeps its own auth_env), and with git push blocked (block_git_push)."""
     hidden = SECRET_KEYS | {proj.cfg["notify"].get("smtp_password_env") or ""}
+    hidden |= set(scrubbed_names(proj, agent))
     env = {k: v for k, v in os.environ.items() if k not in hidden}
+    if proj.cfg.get("block_git_push", True):
+        # push.recurseSubmodules is read by `git push` alone, before anything else, and an
+        # invalid value makes it stop ("bad push.recursesubmodules argument"), whatever the
+        # user's own url.*.pushInsteadOf rules or command-line flags; fetch, pull, commit and
+        # the rest never read it. The pushInsteadOf rewrite is a second line for old gits.
+        try:
+            n = max(0, int(env.get("GIT_CONFIG_COUNT") or 0))
+        except ValueError:
+            n = 0
+        env.update({f"GIT_CONFIG_KEY_{n}": "push.recurseSubmodules",
+                    f"GIT_CONFIG_VALUE_{n}": "blocked-by-dev-orchestrator",
+                    f"GIT_CONFIG_KEY_{n + 1}": f"url.{BLOCKED_PUSH}.pushInsteadOf",
+                    f"GIT_CONFIG_VALUE_{n + 1}": "",
+                    "GIT_CONFIG_COUNT": str(n + 2)})
+        env["GH_CONFIG_DIR"] = str(proj.sd / "gh-logged-out")  # gh sees no stored login
     env.update(extra or {})
     return env
 
@@ -840,7 +909,9 @@ def ensure_claude_settings(proj):
     if not rules and not path.exists():
         return
     if rules:
-        rules.append("Edit(.claude/**)")  # agents must not loosen their own rules
+        # agents must not loosen their own rules, or the orchestrator's settings for the
+        # next run (scrub_env, block_git_push, agent commands); see guard_config for agy
+        rules += ["Edit(.claude/**)", "Edit(orchestrator/config.json)"]
     try:
         cur = json.loads(path.read_text()) if path.exists() else {}
     except json.JSONDecodeError:
@@ -1049,7 +1120,8 @@ def quota_snapshot(proj, agent_name):
         return None
     try:
         r = subprocess.run(cmd, cwd=proj.root, capture_output=True, text=True, timeout=30,
-                           env=child_env(proj))
+                           env=child_env(proj, proj.cfg["agents"][agent_name].get("env"),
+                                         agent=agent_name))
     except (OSError, subprocess.TimeoutExpired):
         return None
     got = {re.sub(r"\s+", " ", m.group(1)).strip(): int(m.group(2))
@@ -1110,7 +1182,7 @@ def run_agent(proj, agent_name, prompt, label, role="builder"):
             proc = subprocess.Popen(
                 cmd, cwd=proj.root, stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL,
                 stdout=lf, stderr=subprocess.STDOUT, text=True,
-                env=child_env(proj, spec.get("env")),
+                env=child_env(proj, spec.get("env"), agent=agent_name),
                 start_new_session=True)  # own process group, so a timeout kills its children too
             if use_stdin:
                 proc.stdin.write(prompt)
@@ -1703,6 +1775,29 @@ def verify_input(proj, path):
             "output to fix. Don't read it unless a finding refers to it.")
 
 
+def config_bytes(proj):
+    path = proj.dir / "config.json"
+    return path.read_bytes() if path.exists() else None
+
+
+def guard_config(proj, before, label):
+    """orchestrator/config.json holds the settings that keep agents in check (scrub_env,
+    block_git_push, agent commands), and the reviewer's diff leaves orchestrator/ out. So a
+    builder's edit to it is put back, and you're told. (Claude is also denied the edit.)"""
+    path = proj.dir / "config.json"
+    if config_bytes(proj) == before:
+        return
+    if before is None:
+        path.unlink()
+    else:
+        path.write_bytes(before)
+    msg = (f"the builder changed orchestrator/config.json during {label}; the change was "
+           "undone. Agents must not edit the orchestrator's settings; check its log if this "
+           "is unexpected")
+    proj.event(msg)
+    notify(proj, "builder edited orchestrator/config.json", msg + ".")
+
+
 def phase_build(proj, kind):
     r = proj.state["round"]
     report_path = proj.out / f"{kind}-r{r:02d}.json"
@@ -1727,7 +1822,9 @@ def phase_build(proj, kind):
                     standards_block=standards_block(proj, "builder", kind),
                     failures=failures_block(proj),
                     directive=proj.cfg.get("directive") or "")
+    config_before = config_bytes(proj)
     report, _ = call_role(proj, "builder", prompt, kind, report_path)
+    guard_config(proj, config_before, kind)
     if report is None:
         return False
     proposed = report.get("verify_cmd")
@@ -2645,7 +2742,159 @@ def doctor_text(proj):
     lines.append(f"review_checks: {len(rc)} configured" if rc else "review_checks: none")
     fc = cfg.get("final_checks") or []
     lines.append(f"final_checks: {len(fc)} configured" if fc else "final_checks: none")
+    lines += security_lines(proj)
     return "\n".join("  " + l for l in lines)
+
+
+# Where credentials commonly live in a home folder: (path, what to look for). None means the
+# file existing is enough; a string means it must contain that text; "dir" means a non-empty
+# folder; "ssh" means files that start like a private key.
+CREDENTIAL_FILES = [
+    (".ssh", "ssh"), (".aws/credentials", None), (".aws/sso/cache", "dir"),
+    (".config/gh/hosts.yml", "oauth_token"), (".netrc", None), (".git-credentials", None),
+    (".npmrc", ("_authToken", "_auth=", "_password=")), (".yarnrc.yml", "npmAuthToken"),
+    (".docker/config.json", ('"auth"', "identitytoken", "registrytoken")),
+    (".kube/config", None), (".config/gcloud/application_default_credentials.json", None),
+    (".config/gcloud/credentials.db", None), (".azure/msal_token_cache.json", None),
+    (".pypirc", "password"), (".cargo/credentials.toml", None), (".gem/credentials", None),
+    (".gnupg/private-keys-v1.d", "dir"), (".pgpass", None), (".my.cnf", "password"),
+    (".terraform.d/credentials.tfrc.json", None), (".composer/auth.json", None),
+    (".config/glab-cli/config.yml", "token"), (".fly/config.yml", "access_token"),
+    (".supabase/access-token", None),
+]
+BROWSER_PROFILES = ["Library/Application Support/Google/Chrome", "Library/Application Support/Arc",
+                    "Library/Application Support/BraveSoftware", "Library/Application Support/Firefox",
+                    "Library/Application Support/Microsoft Edge", "Library/Safari",
+                    ".config/google-chrome", ".mozilla/firefox"]
+
+
+def holds_credentials(p, what):
+    try:
+        if what is None:
+            return p.is_file()
+        if what == "dir":
+            return p.is_dir() and any(p.iterdir())
+        if what == "ssh":
+            n = 0
+            for f in p.iterdir():
+                if f.is_file() and not f.name.endswith(".pub"):
+                    with open(f, "rb") as fh:
+                        n += fh.read(64).startswith(b"-----BEGIN ")
+            return n
+        text = p.read_text(errors="replace")
+        return any(m in text for m in ((what,) if isinstance(what, str) else what))
+    except OSError:
+        return False
+
+
+def readable_credentials(home):
+    found = []
+    for rel_path, what in CREDENTIAL_FILES:
+        p = home / rel_path
+        if not p.exists() or not os.access(p, os.R_OK):
+            continue
+        hit = holds_credentials(p, what)
+        if hit:
+            found.append(f"~/{rel_path}" + (f" ({hit} private key(s))" if what == "ssh" else ""))
+    browsers = [b.split("/")[-1] for b in BROWSER_PROFILES
+                if (home / b).is_dir() and os.access(home / b, os.R_OK)]
+    if browsers:
+        found.append("browser profiles (cookies, sessions): " + ", ".join(browsers))
+    return found
+
+
+def project_secrets(root):
+    """.env files in the project, and credentials written into its git remote URLs."""
+    found = [f.name for f in sorted(root.glob(".env*")) if f.is_file()
+             and not f.name.endswith((".example", ".sample", ".template"))]
+    try:
+        if re.search(r"://[^/@\s:]+:[^/@\s]+@", (root / ".git" / "config").read_text()):
+            found.append(".git/config (a remote URL with a password or token)")
+    except OSError:
+        pass
+    return found
+
+
+def readable_other_homes(home, base=None):
+    """Other users' home folders this user can open (macOS gives every standard user the
+    'staff' group, and homes are group-readable by default)."""
+    out = []
+    base = base or (Path("/Users") if sys.platform == "darwin" else home.parent)
+    try:
+        users = [d for d in base.iterdir() if d.is_dir() and d.resolve() != home.resolve()
+                 and d.name not in ("Shared", "Guest") and not d.name.startswith(".")]
+    except OSError:
+        return out
+    for d in users:
+        try:
+            next(iter(d.iterdir()), None)
+            out.append(str(d))
+        except OSError:
+            if os.access(d, os.X_OK):  # can't list it, but known paths inside still open
+                out.append(f"{d} (enter only)")
+    return out
+
+
+def current_user():
+    try:
+        import pwd
+        e = pwd.getpwuid(os.getuid())
+        return e.pw_name, Path(e.pw_dir)
+    except (ImportError, KeyError):
+        return os.environ.get("USER") or "?", Path.home()
+
+
+def security_lines(proj, home=None, users_dir=None):
+    """What an agent running for this project could reach. Agents run as this user, so
+    whatever is listed here is readable by them, and by anything that injects instructions
+    into what they read."""
+    cfg = proj.cfg
+    user, real_home = current_user()
+    home = home or real_home
+    lines = [f"security (agents run as user {user}; README 'Security'):"]
+    creds = readable_credentials(home)
+    lines.append("  credentials agents can read: " + ("; ".join(creds) if creds else "none found"))
+    if sys.platform == "darwin":
+        lines.append("  (not checked: the login Keychain, where git and gh may keep tokens; "
+                     "agents can ask it for them)")
+    if SECRETS_FILE.exists():
+        lines.append(f"  orchestrator mail secret: {SECRETS_FILE} is readable by agents (Claude's "
+                     "deny rule covers only its Read tool); use a dedicated bot mail account")
+    local = project_secrets(proj.root)
+    if local:
+        lines.append("  secrets in the project: " + ", ".join(local))
+    others = readable_other_homes(home, users_dir)
+    if others:
+        lines.append("  other users' home folders agents can open: " + ", ".join(others))
+    try:
+        repos = sum(1 for d in proj.root.parent.iterdir()
+                    if d != proj.root and (d / ".git").exists() and os.access(d, os.R_OK))
+    except OSError:
+        repos = 0
+    if repos:
+        lines.append(f"  other git repos next to this one that agents can read and change: {repos}")
+    if cfg.get("scrub_env", True):
+        gone = scrubbed_names(proj)
+        lines.append("  secret-looking environment variables removed (each agent keeps its own "
+                     "auth_env; verify gets none): "
+                     + (", ".join(gone) if gone else "none present")
+                     + (f"; passed through: {', '.join(cfg['env_passthrough'])}"
+                        if cfg.get("env_passthrough") else ""))
+    else:
+        lines.append("  WARNING: environment passed to agents unfiltered (scrub_env is off)")
+    lines.append("  git push from agents and verify: " + (
+        "blocked (gh's stored login hidden too)" if cfg.get("block_git_push", True) else
+        "WARNING: allowed (block_git_push is off)"))
+    used = {cfg["roles"].get("builder"), cfg["roles"].get("reviewer")}
+    if any(cfg["agents"].get(a, {}).get("cmd", [""])[0] == "claude" for a in used if a):
+        lines.append(f"  Claude deny rules: {len(cfg.get('deny_rules') or [])} (they cover "
+                     "Claude's own tools, not commands it runs in a shell); agy has none")
+    exposed = bool(creds or others or repos or local)
+    lines.append("  isolation: " + (
+        "none. Agents can reach what is listed above; consider a dedicated user "
+        "(README 'Security')" if exposed else
+        "nothing sensitive found for this user, which is what a dedicated user should look like"))
+    return lines
 
 
 def cmd_doctor(args):

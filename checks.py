@@ -591,3 +591,31 @@ def condense_output(text, min_repeats=3, max_period=12):
             out.append(lines[i])
             i += 1
     return "\n".join(out), removed
+
+
+# A line reporting a passed test: vitest/jest/playwright ticks, pytest -v, go test, mocha.
+PASS_LINE = re.compile(r"^\s*(?:[✓✔√]|PASS\b|--- PASS:|ok\s+\S|\S+::\S+\s+PASSED\b)")
+
+
+def collapse_passing(text, min_run=3):
+    """For a failed verify: runs of passed-test lines say nothing about what to fix, so each
+    run becomes one count line. Returns (text, lines removed)."""
+    out, run, removed = [], [], 0
+
+    def flush():
+        nonlocal removed
+        if len(run) >= min_run:
+            out.append(f"[orchestrator] ... {len(run)} passed-test line(s) omitted")
+            removed += len(run)
+        else:
+            out.extend(run)
+        run.clear()
+
+    for line in text.split("\n"):
+        if PASS_LINE.match(line):
+            run.append(line)
+        else:
+            flush()
+            out.append(line)
+    flush()
+    return "\n".join(out), removed

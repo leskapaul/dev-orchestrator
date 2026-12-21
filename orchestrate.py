@@ -1565,12 +1565,19 @@ def run_verify(proj):
         if found:
             listed = (f"[orchestrator] FAILED TESTS ({len(found)}, from the {source}; the full "
                       f"output follows):\n{checks.failure_list(found)}\n\n")
-    shown, removed = checks.condense_output(out[-2_000_000:])  # only the tail is kept anyway
-    if removed:
-        full = path.with_name(path.stem + "-full.txt")
-        full.write_text(f"$ {cmd}\nexit={code}\n\n{out}")
-        note += (f"[orchestrator] colour codes stripped and {removed} repeated line(s) of log "
-                 f"noise collapsed; the raw output is in {proj.rel(full)}\n")
+    tail = out[-2_000_000:]  # only the tail is kept anyway
+    shown, removed = checks.condense_output(tail)
+    passed_lines = 0
+    if code != 0:  # the builder reads this to fix it: passed tests are noise
+        shown, passed_lines = checks.collapse_passing(shown)
+    if removed or passed_lines:
+        note += (f"[orchestrator] condensed: {removed} repeated line(s) of log noise and "
+                 f"{passed_lines} passed-test line(s) collapsed; everything needed to fix "
+                 "a failure is below\n")
+    if len(tail) - len(shown) >= max(5000, len(tail) // 10):
+        # a raw copy for people debugging the orchestrator, kept out of the agents' way
+        proj.logs.mkdir(parents=True, exist_ok=True)
+        (proj.logs / f"{path.stem}-raw.txt").write_text(f"$ {cmd}\nexit={code}\n\n{out}")
     text = f"$ {cmd}\nexit={code}\n{note}{listed}\n{shown[-50000:]}"
     if code == 0 and gate_needed(proj, cmd):
         # zero-test detection above only ever sees the test command's own output

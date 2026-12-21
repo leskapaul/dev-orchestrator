@@ -268,6 +268,14 @@ can do. Everything here works for any project: it detects what's there, and quie
 less when it can't tell. `doctor` (also printed at the start of each run, and in the "started"
 email) lists what's active for a project and what to install or configure for the rest.
 
+**Every verify file** (`orchestrator/local/out/verify-rNN.txt`, which the agents read) is
+condensed: colour codes stripped, and runs of repeated log lines (a database notice printed
+per migration, say) collapsed into a count. Lines mentioning errors or failures collapse only
+into exact copies. After a failed verify, runs of passed-test lines collapse too, since they
+say nothing about what to fix. When that saves a lot, the raw output is kept as
+`orchestrator/local/logs/verify-rNN-raw.txt` for you; agents aren't pointed at it, because
+reading both doubled what a fix pass carried.
+
 **After a failed verify, before any LLM:**
 - **A short list of the failed tests**: test, file:line and the first error line, from test
   reports written during verify (JUnit XML, which most runners can write, or the jest/vitest

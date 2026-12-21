@@ -82,7 +82,7 @@ class TestTokenTrims(LoopBase):
 
     def test_verify_output_is_condensed_and_the_raw_kept(self):
         noise = "".join(f"{{\n  severity: 'NOTICE',\n  message: 'relation x{i} exists, skipping'\n}}\n"
-                        for i in range(20))
+                        for i in range(200))
         self.script("t.py", f"print({noise!r}, end=''); print('\\x1b[32m✓ 3 passed\\x1b[0m')")
         self.cfg(verify_cmd=f"{PY} t.py", fail_on_zero_tests=False)
         p = o.Project(self.root)
@@ -90,11 +90,48 @@ class TestTokenTrims(LoopBase):
         ok, path = o.run_verify(p)
         self.assertTrue(ok)
         text = path.read_text()
-        self.assertIn("19 more similar block(s) of 4 lines omitted", text)
+        self.assertIn("199 more similar block(s) of 4 lines omitted", text)
         self.assertIn("✓ 3 passed", text)
         self.assertNotIn("\x1b[", text)
-        self.assertIn("raw output is in orchestrator/local/out/verify-r01-full.txt", text)
-        self.assertIn("relation x19", (p.out / "verify-r01-full.txt").read_text())
+        self.assertIn("condensed: 796 repeated line(s) of log noise", text)
+        self.assertNotIn("-raw.txt", text)  # agents aren't pointed at the raw copy
+        self.assertFalse((p.out / "verify-r01-full.txt").exists())
+        self.assertIn("relation x199", (p.logs / "verify-r01-raw.txt").read_text())
+
+    def test_small_savings_keep_no_raw_copy(self):
+        self.script("t.py", "print('a\\na\\na\\na'); print('3 passed')")
+        self.cfg(verify_cmd=f"{PY} t.py", fail_on_zero_tests=False)
+        p = o.Project(self.root)
+        p.out.mkdir(parents=True, exist_ok=True)
+        o.run_verify(p)
+        self.assertFalse((p.logs / "verify-r01-raw.txt").exists())
+
+    def test_failed_verify_collapses_passed_tests(self):
+        names = [a + b for a in ("auth", "billing", "cart", "dispatch", "email", "feed", "gps", "home")
+                 for b in ("Api", "Ui", "Db", "Jobs", "Rules")]
+        lines = [f" ✓ src/{n}.test.ts (3 tests) 4ms" for n in names]
+        body = "\n".join(lines[:20] + [" × src/bad.test.ts > adds up", "   AssertionError: 1 != 2"]
+                         + lines[20:] + [" Tests  1 failed | 120 passed"])
+        self.script("t.py", f"import sys; print({body!r}); sys.exit(1)")
+        self.cfg(verify_cmd=f"{PY} t.py", rerun_failed_cmd=False)
+        p = o.Project(self.root)
+        p.out.mkdir(parents=True, exist_ok=True)
+        ok, path = o.run_verify(p)
+        self.assertFalse(ok)
+        text = path.read_text()
+        self.assertEqual(text.count("20 passed-test line(s) omitted"), 2)
+        self.assertIn("× src/bad.test.ts > adds up\n   AssertionError: 1 != 2", text)
+        self.assertIn("Tests  1 failed | 120 passed", text)
+        self.assertNotIn("cartDb.test.ts", text)
+
+    def test_passing_verify_keeps_its_test_list(self):
+        body = "\n".join(f" ✓ src/{n}.test.ts (3 tests)" for n in ("auth", "cart", "feed", "gps", "home"))
+        self.script("t.py", f"print({body!r}); print('Tests 30 passed')")
+        self.cfg(verify_cmd=f"{PY} t.py", fail_on_zero_tests=False)
+        p = o.Project(self.root)
+        p.out.mkdir(parents=True, exist_ok=True)
+        o.run_verify(p)
+        self.assertIn("gps.test.ts", (p.out / "verify-r01.txt").read_text())
 
     def test_prompts_carry_the_test_layer_rule(self):
         self.plan("A", [OK_BUILD, FIXED])
@@ -115,6 +152,16 @@ class TestTokenTrims(LoopBase):
 
 
 class TestCondense(unittest.TestCase):
+    def test_passed_line_formats(self):
+        from checks import collapse_passing
+        text = "\n".join([" ✓ a.test.ts (2 tests)", "PASS src/b.test.js", "--- PASS: TestC (0.00s)",
+                          "ok  \texample.com/pkg\t0.1s", "tests/t.py::test_d PASSED",
+                          "FAIL src/e.test.js", "  ✓ one", "  ✓ two"])
+        out, removed = collapse_passing(text)
+        self.assertEqual(removed, 5)
+        self.assertEqual(out, "[orchestrator] ... 5 passed-test line(s) omitted\nFAIL src/e.test.js"
+                              "\n  ✓ one\n  ✓ two")
+
     def test_collapses_similar_lines_but_never_failures(self):
         from checks import condense_output
         lines = [f"ok {i} item" for i in range(10)]

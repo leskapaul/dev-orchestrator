@@ -160,6 +160,14 @@ rerun `run`, which notices answered questions and does a fix pass + review.
      a requirement (`prompts/test-layers.md`), and the reviewer flags unjustified end-to-end
      tests; a project's own test conventions (runners, helpers, how slow
      the suite is) belong in its `AGENTS.md`.
+   - *File size and structure*: if the work touches a file near or over an enforced file-size limit, don't let
+     "this file must not grow" force a hasty extraction mid-feature. Plan a split by
+     responsibility as its own task or run, or name the cohesive pieces to extract, and say
+     what each new file is responsible for. Builders are told to give each new file one
+     responsibility and to share a rule rather than copy it (`prompts/structure.md`); the
+     reviewer flags grab-bag files, one feature sliced by kind ("types", "helpers", "shared"),
+     splits made only to meet a size limit, and the same rule or calculation copied into
+     several places.
    - *Background documents* (earlier reviews, critiques, plans): fold what matters into the
      spec rather than pointing at them. Builders read the documents the spec tells them to
      read, and documents it only cites as history only for a missing detail; everything an agent reads stays in its

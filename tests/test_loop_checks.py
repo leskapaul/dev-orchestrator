@@ -143,13 +143,26 @@ class TestTokenTrims(LoopBase):
             self.assertIn("one-line justification", prompt)
         self.assertIn("3. TEST LAYERS:", implement)
         self.assertIn("Read the documents it tells you to read", implement)
-        self.assertIn("follow the TEST LAYERS rule above", fix)
+        self.assertIn("follow the TEST LAYERS and STRUCTURE rules above", fix)
         self.assertIn("new end-to-end/browser tests that a unit or integration test could replace",
                       calls(self.prompts("B"))[0])
         self.assertIn('never "high" on their own', calls(self.prompts("B"))[0])
         self.assertIn("test layer that proves it",
                       (o.TEMPLATES / "SPEC.md").read_text())
 
+    def test_prompts_carry_the_structure_rule(self):
+        implement, fix = o.render("implement.md"), o.render("fix.md", answers="{{structure}}")
+        for prompt in (implement, fix):
+            self.assertIn("STRUCTURE: when you create, split or extract a file", prompt)
+        self.assertIn("4. STRUCTURE:", implement)
+        self.assertNotIn("{{structure}}", implement)
+        self.assertIn("{{structure}}", fix)  # an answer quoting a placeholder stays as written
+        self.assertIn("follow the TEST LAYERS and STRUCTURE rules above", fix)
+        review = o.render("review.md")
+        self.assertIn("without one clear responsibility", review)
+        self.assertIn("the same knowledge in more than one place", review)
+        self.assertIn("Cohesion and duplication findings", review)
+        self.assertIn("File size and structure", (o.TEMPLATES / "SPEC.md").read_text())
 
 class TestCondense(unittest.TestCase):
     def test_passed_line_formats(self):

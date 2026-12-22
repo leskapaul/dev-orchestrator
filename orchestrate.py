@@ -335,12 +335,16 @@ def child_env(proj, extra=None, agent=None):
 TERMINAL_SLOT = "\x00TERMINAL\x00"  # filled per agent in run_agent; never occurs in file text
 
 
+SHARED_PROMPTS = {"test_layers": "test-layers.md", "structure": "structure.md"}
+
+
 def render(template_name, **vars_):
     """One pass, so text substituted in (a diff, an answer) is never itself substituted."""
     vars_.setdefault("terminal", TERMINAL_SLOT)
     text = (PROMPTS / template_name).read_text()
-    if "{{test_layers}}" in text:  # shared by the builder prompts
-        vars_.setdefault("test_layers", (PROMPTS / "test-layers.md").read_text().strip())
+    for name, file in SHARED_PROMPTS.items():  # rules shared by the builder prompts
+        if "{{%s}}" % name in text:
+            vars_.setdefault(name, (PROMPTS / file).read_text().strip())
     return re.sub(r"\{\{(\w+)\}\}",
                   lambda m: str(vars_[m.group(1)]) if m.group(1) in vars_ else m.group(0), text)
 

@@ -187,8 +187,8 @@ rerun `run`, which notices answered questions and does a fix pass + review.
      "this file must not grow" force a hasty extraction mid-feature. Plan a split by
      responsibility as its own task or run, or name the cohesive pieces to extract, and say
      what each new file is responsible for. Builders are told to give each new file one
-     responsibility and to share a rule rather than copy it (`prompts/structure.md`); the
-     reviewer flags grab-bag files, one feature sliced by kind ("types", "helpers", "shared"),
+     responsibility and to keep each rule in one place (`prompts/structure.md`); the
+     reviewer flags grab-bag files, one feature split across "types", "helpers" and "shared" files,
      splits made only to meet a size limit, and the same rule or calculation copied into
      several places.
    - *Background documents* (earlier reviews, critiques, plans): fold what matters into the

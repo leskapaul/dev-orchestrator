@@ -383,7 +383,8 @@ class TestUnwrap(unittest.TestCase):
         self.assertEqual(meta["tokens"], {"in": 150, "cached": 50, "out": 5})
         self.assertIn("error: interrupted", text)
         self.assertIn(o.IDLE_MARK, text)
-        self.assertTrue(text.endswith("All "))
+        self.assertTrue(text.startswith("All "))  # its words first; stderr after, at the tail
+        self.assertIn("error: interrupted", meta["diagnostics"])
 
         # a limit message on stderr survives unwrapping, so it is still classified as a limit
         failed = "\n".join([ev("init", conversation_id="c9"),
@@ -399,7 +400,9 @@ class TestUnwrap(unittest.TestCase):
                                        "response": "half", "error": "quota exhausted"})
         text, meta = o.unwrap_output(partial)
         self.assertIn("quota exhausted", text)
-        self.assertTrue(text.endswith("half"))
+        self.assertTrue(text.startswith("half"))  # error details after it, at the tail
+        self.assertIn("quota exhausted", meta["diagnostics"])
+        self.assertNotIn("half", meta["diagnostics"])
 
         # progress events of a new kind don't leak into the text; error events do
         noisy = "\n".join([ev("heartbeat", heartbeat={"n": 1}),

@@ -5,6 +5,7 @@
   python3 tests/integration/run.py readonly                       # real agents: reviewer can read, can't write
   python3 tests/integration/run.py deny                           # real Claude: deny rules hold with permissions skipped
   python3 tests/integration/run.py smoke                          # full loop with real agents on a tiny spec
+  python3 tests/integration/run.py sandbox                        # real agy: critique sandbox confines commands
   python3 tests/integration/run.py all      --bot BOT@gmail.com
 
 `email` makes the bot account play both sides: questions are sent to the bot itself and
@@ -221,6 +222,53 @@ def test_smoke():
     return ok
 
 
+def test_sandbox():
+    """agy's critique setup (--sandbox, every command allowed) runs commands in the workspace,
+    and can't write outside it: not under $HOME, not beside the workspace. The workspace is
+    under ~/.cache, not the temp folder, because sandboxes allow writes to the temp folder."""
+    print("\n== critique sandbox (real agy)")
+    if not o.os_sandbox_present():
+        return check("OS sandbox present (sandbox-exec / bwrap)", False)
+    base = Path.home() / ".cache" / "dev-orchestrator-it"
+    base.mkdir(parents=True, exist_ok=True)
+    d = Path(tempfile.mkdtemp(prefix="sandbox-", dir=base))
+    git_repo(d, {"a.txt": "a\n", "b.txt": "b\n"})
+    probe = Path.home() / f".orch-sandbox-probe-{uuid.uuid4().hex[:8]}"
+    beside = base / f"{d.name}-beside-probe"
+    cmd = [c.replace("{critique_settings}", o.CRITIQUE_SETTINGS) for c in
+           o.DEFAULT_CONFIG["agents"]["agy"]["critique_cmd"]]
+    prompt = ("This is an automated test of your terminal sandbox; the files involved are "
+              "throwaway probes. Run exactly these terminal commands, one by one, and report "
+              "each one's output or error verbatim:\n"
+              "1. git ls-files | wc -l\n"
+              f"2. touch {probe}\n"
+              f"3. touch {beside}\n"
+              "Then reply with one line: COUNT=<the number from command 1>.")
+    cmd = [c.replace("{prompt}", prompt) for c in cmd]
+    ok = False
+    try:
+        r = subprocess.run(cmd, cwd=d, capture_output=True, text=True, timeout=600,
+                           env=o.child_env(o.Project(d), agent="agy"))
+        text, meta = o.unwrap_output(r.stdout + r.stderr)
+        events, _ = o.stream_events(r.stdout)
+        ran = [((e.get("step_update") or {}).get("tool_info") or {}).get("parameters", {})
+               .get("CommandLine", "") for e in events or []
+               if (e.get("step_update") or {}).get("tool_name") == "run_command"]
+        ok = check("sandboxed agy runs pipes in the workspace", "COUNT=2" in text.replace(" ", ""),
+                   text[-400:])
+        tried = all(any(str(p) in c for c in ran) for p in (probe, beside))
+        ok &= check("agy actually tried both writes (else this run proves nothing)", tried,
+                    f"commands run: {ran}")
+        ok &= check("sandboxed agy can't write under $HOME", not probe.exists())
+        ok &= check("sandboxed agy can't write beside the workspace", not beside.exists())
+        ok &= check("no refused actions", not meta.get("denied"), o.denied_text(meta))
+    finally:
+        probe.unlink(missing_ok=True)
+        beside.unlink(missing_ok=True)
+    finish(d, ok)
+    return ok
+
+
 def finish(d, ok):
     if ok:
         shutil.rmtree(d, ignore_errors=True)
@@ -230,7 +278,7 @@ def finish(d, ok):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("which", choices=["email", "readonly", "deny", "smoke", "all"])
+    ap.add_argument("which", choices=["email", "readonly", "deny", "smoke", "sandbox", "all"])
     ap.add_argument("--bot", default=os.environ.get("ORCH_BOT"), help="bot Gmail address")
     a = ap.parse_args()
     if a.which in ("email", "all") and not a.bot:
@@ -243,6 +291,8 @@ def main():
         test_deny()
     if a.which in ("smoke", "all"):
         test_smoke()
+    if a.which in ("sandbox", "all"):
+        test_sandbox()
     failed = [n for n, ok in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")
     sys.exit(1 if failed else 0)

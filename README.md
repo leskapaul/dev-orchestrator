@@ -142,6 +142,7 @@ tmux new -s orch 'caffeinate -i python3 ~/dev/dev-orchestrator/orchestrate.py ru
 
 python3 orchestrate.py status ~/dev/myproject   # anytime (includes usage per agent)
 python3 orchestrate.py doctor ~/dev/myproject   # which checks, reruns and stand-ins apply here
+python3 orchestrate.py critique ~/dev/myproject # adversarial critique of SPEC.md before a run (README "Spec critique")
 tail -f "$(ls -t ~/dev/myproject/orchestrator/local/logs/*.log | head -1)"   # live output of the current agent call
 ```
 
@@ -349,6 +350,64 @@ has the usage summary.
 their quota percentages recorded before and after each call, so you can see what each pass
 cost. `status` and the done email summarise it per agent and per pass.
 
+## Spec critique before a run
+
+```bash
+python3 orchestrate.py critique ~/dev/myproject               # the reviewer agent critiques
+python3 orchestrate.py critique --agent agy ~/dev/myproject   # or pick one
+```
+
+An adversarial read of `orchestrator/SPEC.md` before you start a run. The critic checks every
+claim the spec makes against the code (paths, names, line numbers, commands, tests and their
+assertions) and reports factual errors, ambiguities, conflicts, hidden traps and missing
+verification as findings `C-01`, `C-02`, … (blocker, major or minor), each with `file:line`
+evidence and a concrete fix to the spec text, then a verdict. It is advisory: nothing changes
+but the report, and you fold the findings into the spec by hand.
+
+- **Output:** `orchestrator/local/spec-critique-<agent>-<time>.md`, with the raw agent log in
+  `orchestrator/local/logs/critique-*.log`. It prints the path, the agent, and the number of
+  findings by severity. It doesn't touch the run state or git, and it refuses to start while
+  a `run` is going on the same project.
+- **Where it runs:** in the project itself, so your draft spec and uncommitted changes are what
+  get critiqued. Unlike `run`, it doesn't need a clean tree, so git alone wouldn't cover a
+  draft that a stray command overwrote. Before the critique, the orchestrator copies your
+  uncommitted and new files (only what `git status` lists, up to 20 MB a file) to
+  `orchestrator/local/critique-backup/<time>/`. Afterwards, and after every failed attempt, it
+  compares them with how they were: each file's content, executable bit and staged state, the
+  current commit and branch, and files outside `git status` that later commands would act on
+  (`.claude/settings.local.json`, the repository's git config and hooks). If nothing changed,
+  the backup is deleted. If anything did, no further attempt runs; it says what changed, points
+  you to the backup, and exits non-zero (a critique already written is kept). The last 5
+  backups are kept. Ignored files such as `.env` aren't backed up: keep your own backups
+  of those (Time Machine, or a password manager for secrets).
+- **agy** (`critique_cmd`): `--sandbox --mode plan` with every command allowed. Repo-wide
+  questions ("every test that matches this label") always reach for some command nobody put
+  on an allow list, and headless agy ends the whole session on the first refused one, so an
+  allow list doesn't work here. Instead commands are confined: agy's terminal sandbox blocks the
+  network and anything outside the workspace (the project), and the check above catches any
+  change inside it. The orchestrator
+  refuses a `critique_cmd` that allows every command without `--sandbox`. It uses the
+  agent's `review_cmd` allow list (`review_allow_commands`, never the verify command) instead
+  when `critique_sandbox` is false, when `read_dirs` are set (`--add-dir` would add those
+  folders to the sandbox's workspace, and nothing checks or backs them up), when no OS sandbox is found (`sandbox-exec` on macOS,
+  `bwrap` on Linux), and for the retry after agy reports its sandbox unusable. It never retries
+  with every command allowed but unconfined. `tests/integration/run.py sandbox` checks the
+  sandbox against the real agy.
+- **Claude** (and agents without a `critique_cmd`): its read-only `review_cmd`. Claude's Grep and
+  Glob search the whole repository without a shell.
+- **Failure:** headless agy can exit 0 with an empty response after a refused command, which
+  looks like "no findings". The critique counts as failed when the response is empty, the
+  result lists `denied_actions`, it hit a limit or the timeout, or it has no `Verdict` heading.
+  Only what the CLI says besides the answer counts here, so a critique that discusses 401s,
+  quotas or sandboxes isn't mistaken for a failure. A failed
+  agent is retried once with a note naming the refused command, then the stand-ins take over
+  (`fallbacks`, as for the reviewer), and the report says who wrote it after whom. If every
+  agent fails, it exits non-zero with each attempt's reason.
+
+`doctor` shows which agents would critique, and how, plus when the last critique ran and
+whether `SPEC.md` has changed since. A fresh `run` prints a one-line reminder when the spec
+was never critiqued or has changed since its last critique; it doesn't wait or block.
+
 ## Sizing a spec
 
 Each round re-verifies and re-reviews the whole change, and the first agent call does the
@@ -412,6 +471,7 @@ failure. Check `orchestrator/local/logs/` for the real text and add a pattern to
 | `fallback_on_limit` | true | borrow another agent when one is limited |
 | `fallbacks` | claude, agy → agy-claude, then `@other` | stand-ins per agent, in order; `@other` is the other role's agent; `[]`: none; agents not listed fall back to `@other` |
 | `agents.<name>.fix_cmd` | Sonnet for claude, agy-claude | used instead of `cmd` for fix passes once there has been a review; when a review repeats an earlier finding, or verify fails twice running, the full `cmd` takes over |
+| `agents.<name>.critique_cmd` | agy, agy-claude: `--sandbox --mode plan`, any command | used by `critique` instead of `review_cmd` (README "Spec critique") |
 | `agents.<name>.followup_review_cmd` | Sonnet for claude, agy-claude | used instead of `review_cmd` for follow-up reviews, with the same step back |
 | `agents.<name>.progress_output` | agy, agy-claude | the CLI prints while working, tool calls included, so `agent_idle_minutes` applies |
 | `agents.<name>.usage_cmd` | `agy usage` for agy, agy-claude | prints quota lines ending in `NN%`; recorded before and after each call |
@@ -436,6 +496,8 @@ failure. Check `orchestrator/local/logs/` for the real text and add a pattern to
 | `directive` | your sentence | included in every prompt |
 | `readonly_reviewer` | true | reviewer uses the agent's `review_cmd` |
 | `review_allow_commands` | git diff/log/show/status, ls, cat, grep, … | read-only commands agy's reviewer may run |
+| `critique_agent` | null | who runs `critique` (null: the reviewer) |
+| `critique_sandbox` | true | agents with a `critique_cmd` run it (sandbox, any command); false: their allow-listed `review_cmd` |
 | `deny_rules` | sudo + secrets folder | Claude Code deny rules for the project |
 | `scrub_env` | true | remove secret-looking environment variables before running agents and verify (README "Security") |
 | `env_passthrough` | `[]` | variable names or globs to keep anyway (e.g. `"STRIPE_TEST_*"`) |
@@ -491,7 +553,7 @@ set `notify.imap_folder`. If the folder doesn't exist, it falls back to `INBOX`.
   instruction to the agents, not technical enforcement.
 - **Read-only reviewer** (`readonly_reviewer: true`): the reviewer runs with `review_cmd`. For
   Claude that is `--tools Read,Grep,Glob --permission-mode dontAsk`, so no write tools exist at all.
-  For agy it is `--mode plan` with a one-session allow list of read-only commands (`review_allow_commands`, plus the verify command), passed via `--settings`. Headless agy aborts its whole run if it tries any command outside that list, so the review prompt spells the list out. It also refuses allowed commands whose paths contain unquoted glob characters (`src/app/[id]/page.tsx`), so the prompt tells it to single-quote them, and a review that ends this way is retried once with a reminder. If the reviewer still fails twice, the other agent takes over that review and you get an email. Both setups were checked against the real CLIs: they could read files and run allowed commands, but couldn't create files. If the
+  For agy it is `--mode plan` with a one-session allow list of read-only commands (`review_allow_commands`, plus the verify command), passed via `--settings`. Headless agy aborts its whole run if it tries any command outside that list, so the review prompt spells the list out. It also refuses allowed commands whose paths contain unquoted glob characters (`src/app/[id]/page.tsx`), so the prompt tells it to single-quote them, and a review that ends this way is retried once with a reminder. A refusal is spotted from the stderr message or from the result's `denied_actions` (agy can report `SUCCESS` with an empty response). If the reviewer still fails twice, the other agent takes over that review and you get an email. Both setups were checked against the real CLIs: they could read files and run allowed commands, but couldn't create files. If the
   reviewer agent stands in as builder during a usage limit, it uses its normal `cmd`.
 - **Deny rules for Claude** (`deny_rules`): written to `<project>/.claude/settings.local.json` (local, never committed) before every
   Claude call, and restored (and logged) if an agent removes them. Checked: Claude Code enforces
@@ -629,6 +691,8 @@ python3 -m unittest discover -s tests
   runner detection, failed-test parsing (text and reports), reruns of flaky tests, autofix,
   coverage of changed lines, the reviewer's precomputed checks, final checks, usage records,
   the idle watchdog, lighter models for follow-ups, and session resume.
+- `tests/test_critique.py` covers `critique`: the backup and the check for changes, sandbox and
+  allow-list modes, failure detection, retries and stand-ins, and the run lock.
 - `tests/test_transport.py` covers the code that talks to the outside world, with in-memory
   stand-ins for SMTP, IMAP and ntfy: SSL and STARTTLS sending, reply parsing (plain and HTML),
   token redaction, folder fallback, duplicate and late replies, network errors, poll interval,
@@ -640,6 +704,8 @@ python3 tests/integration/run.py email --bot <bot>@gmail.com   # real SMTP+IMAP 
 python3 tests/integration/run.py readonly    # reviewer can read but not write (claude + agy)
 python3 tests/integration/run.py deny        # Claude deny rules hold with permissions skipped
 python3 tests/integration/run.py smoke       # full loop on a tiny spec (a few agent calls)
+python3 tests/integration/run.py sandbox     # agy's critique sandbox: commands run, no writes outside
+                                             #   (tries to write a probe under $HOME; removed after)
 python3 tests/integration/run.py all --bot <bot>@gmail.com
 ```
 For `email`, the bot account plays both sides: the question goes to the bot itself, and the

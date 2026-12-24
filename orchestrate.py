@@ -9,6 +9,7 @@ Usage:
   orchestrate.py doctor <project>     show which checks, reruns and agents are active here
   orchestrate.py digest <project>     send a progress digest now (cron-friendly)
   orchestrate.py notify-test <project> send a test notification
+  orchestrate.py critique [--agent A] <project>  adversarial critique of SPEC.md before a run
 
 Standard library only (Python 3.9+).
 """
@@ -73,6 +74,11 @@ DEFAULT_CONFIG = {
             # command not on the allow list, so the list is spelled out in the prompt too
             "review_cmd": ["agy", "--mode", "plan", "--settings", "{review_settings}",
                            "--output-format", "stream-json", "-p", "{prompt}"],
+            # `critique`: any command, but only in agy's terminal sandbox (no network, no
+            # access outside the workspace); see README "Spec critique"
+            "critique_cmd": ["agy", "--sandbox", "--mode", "plan", "--settings",
+                             "{critique_settings}", "--output-format", "stream-json",
+                             "-p", "{prompt}"],
             "progress_output": True,  # stream-json prints a line per step and tool call, so
                                       # agent_idle_minutes applies
             "usage_cmd": ["agy", "usage"],  # quota % remaining, recorded before/after calls
@@ -91,6 +97,9 @@ DEFAULT_CONFIG = {
             "followup_review_cmd": ["agy", "--model", "claude-sonnet-5-5-high", "--mode", "plan",
                                     "--settings", "{review_settings}", "--output-format",
                                     "stream-json", "-p", "{prompt}"],
+            "critique_cmd": ["agy", "--model", "claude-opus-5-5-high", "--sandbox", "--mode",
+                             "plan", "--settings", "{critique_settings}", "--output-format",
+                             "stream-json", "-p", "{prompt}"],
             "progress_output": True,
             "usage_cmd": ["agy", "usage"],
             "auth_env": ["GEMINI_*", "GOOGLE_API_KEY", "GOOGLE_GENAI_*", "ANTIGRAVITY_*"],
@@ -101,6 +110,8 @@ DEFAULT_CONFIG = {
         #     (both step back to the full model when a finding repeats; see light_pass_ok)
         #   "progress_output": true if the CLI prints while it works, tool calls included
         #     (enables the idle watchdog; agy does with --output-format stream-json)
+        #   "critique_cmd": used by `critique` (else review_cmd). {critique_settings} allows
+        #     every command, so the command must also pass --sandbox
         #   "usage_cmd": a command printing "... NN%" quota lines, run before and after calls
         #   "resume_args": e.g. ["--resume", "{session}"], for resume_builder_session
         #   "env": extra environment variables for this agent
@@ -112,6 +123,10 @@ DEFAULT_CONFIG = {
     "review_allow_commands": ["git diff", "git log", "git show", "git status", "git ls-files",
                               "git blame", "ls", "cat", "head", "tail", "wc", "grep", "pwd"],
     "readonly_reviewer": True,
+    # `critique`: who critiques orchestrator/SPEC.md (null: the reviewer), and whether agents
+    # with a critique_cmd may use it (false: review_cmd and its allow list instead)
+    "critique_agent": None,
+    "critique_sandbox": True,
     # extra directories agents may read (e.g. a sibling repo the spec points at). Passed as
     # --add-dir to every agent call; headless agy refuses reads outside its workspace otherwise.
     "read_dirs": [],
@@ -846,15 +861,15 @@ class AgentLimited(Exception):
 
 def classify_failure(proj, output, code):
     text = output[-4000:].lower()
+    # On a clean exit only trust a match in short output (avoids false positives when the
+    # agent merely *talks* about logins or rate limits in real work).
+    trusted = code != 0 or len(output.strip()) < 600
     for pat in proj.cfg["auth_patterns"]:
-        if re.search(pat, text):
+        if re.search(pat, text) and trusted:
             return "auth"
     for pat in proj.cfg["limit_patterns"]:
-        if re.search(pat, text):
-            # On a clean exit only trust a match in short output (avoids false positives
-            # when the agent merely *talks* about rate limits in real work).
-            if code != 0 or len(output.strip()) < 600:
-                return "limit"
+        if re.search(pat, text) and trusted:
+            return "limit"
     return "error" if code != 0 else None
 
 
@@ -909,8 +924,9 @@ def limit_reset_time(output, now_dt=None):
     return at.timestamp() + 60  # a minute of slack after the reset
 
 
-def ensure_claude_settings(proj):
-    """(Re)write deny rules into the project's Claude settings; restores them if tampered with."""
+def ensure_claude_settings(proj, record=True):
+    """(Re)write deny rules into the project's Claude settings; restores them if tampered with.
+    record=False (outside a run) leaves the run state alone."""
     rules = list(proj.cfg.get("deny_rules") or [])
     protect = protect_standards_active(proj)
     if protect:
@@ -934,12 +950,13 @@ def ensure_claude_settings(proj):
         tracked = set(proj.state.get("deny_written") or []) if isinstance(
             proj.state.get("deny_written"), list) else set()
         lost = [r for r in missing if r in tracked]
-        if path.exists() and lost:
+        if path.exists() and lost and record:
             proj.event(f"deny rules were removed from .claude/settings.local.json; restored {lost}")
         deny[:] = [r for r in deny if r not in stale] + missing
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps(cur, indent=2) + "\n")
-    proj.state["deny_written"] = rules
+    if record:
+        proj.state["deny_written"] = rules
 
 
 def light_fix_ok(proj):
@@ -994,23 +1011,32 @@ def terminal_text(proj, agent_name, role):
     if role != "reviewer" or base is proj.cfg["agents"][agent_name]["cmd"]:
         return ""
     if any("{review_settings}" in c for c in base):
-        listed = ", ".join(f"`{c}`" for c in review_allowed(proj))
-        return ("TERMINAL: you may run ONLY these terminal commands (with any arguments): "
-                f"{listed}. Any other terminal command, and any pipe, redirection or command "
-                "chaining, ends your session with nothing reported, so don't try. Put every path "
-                "or argument that contains [ ] * ? or other glob characters in single quotes "
-                "(e.g. `git diff main...HEAD -- 'src/app/[id]/page.tsx'`); unquoted, the "
-                "command is refused the same way. Use your "
-                "file-reading and search tools for everything else.")
+        return allowlist_terminal(review_allowed(proj))
     return ("TERMINAL: you have no terminal in this session. Use your file-reading and search "
             "tools; the verification output is in the file named above.")
+
+
+def allowlist_terminal(cmds):
+    listed = ", ".join(f"`{c}`" for c in cmds)
+    return ("TERMINAL: you may run ONLY these terminal commands (with any arguments): "
+            f"{listed}. Any other terminal command, and any pipe, redirection or command "
+            "chaining, ends your session with nothing reported, so don't try: run one simple "
+            "command at a time (an allowed `git status` doesn't cover `git status && git log`). "
+            "Put every path or argument that contains [ ] * ? or other glob characters in "
+            "single quotes (e.g. `git diff main...HEAD -- 'src/app/[id]/page.tsx'`); unquoted, "
+            "the command is refused the same way. Use your file-reading and search tools for "
+            "everything else, including searches across the whole repository.")
+
+
+def allow_settings(cmds):
+    return json.dumps({"permissions": {"allow": [f"command({c})" for c in cmds]}})
 
 
 def with_read_dirs(proj, agent_name, base):
     flag = proj.cfg["agents"][agent_name].get("add_dir_flag", "--add-dir")
     extra = []
     for d in proj.cfg.get("read_dirs") or []:
-        extra += [flag, os.path.expanduser(d)]
+        extra += [flag, os.path.normpath(proj.root / os.path.expanduser(d))]
     return [base[0]] + extra + list(base[1:]) if extra and flag else list(base)
 
 
@@ -1039,7 +1065,8 @@ def stream_events(output):
 
 def unwrap_stream(events, other):
     """(text, meta) from an agy event stream. Lines that aren't events (stderr: limit
-    messages, errors) are kept ahead of the text so failures can still be classified."""
+    messages, errors) are kept after the text, and in meta["diagnostics"], so failures can
+    still be classified (and the tail, where limit messages are looked for, keeps them)."""
     result = next((e["result"] for e in reversed(events)
                    if e.get("event") == "result" and isinstance(e.get("result"), dict)), None)
     # events other than progress (errors, or kinds added later) that mention a failure
@@ -1059,10 +1086,26 @@ def unwrap_stream(events, other):
             tokens["out"] += (u.get("output_tokens") or 0) + (u.get("thinking_tokens") or 0)
         if any(tokens.values()):
             meta["tokens"] = tokens
+        meta["response"] = text
+        partial = text[-2000:]  # it crashed or was stopped: its last words may say why
     else:
         text, meta = agy_result(result)
+        partial = ""
+    commands = [((s.get("tool_info") or {}).get("parameters") or {}).get("CommandLine")
+                for e in events for s in [e.get("step_update") or {}]
+                if s.get("tool_name") == "run_command"]
+    refused = [a for a in result.get("denied_actions") or [] if isinstance(a, dict)] if result else []
+    if any(a.get("action") == "command" for a in refused) and any(commands):
+        meta["last_command"] = [c for c in commands if c][-1]
+    # a command that couldn't start in the OS sandbox fails inside its own step's output
+    if any(re.match(r"\s*(Command exited with code [1-9]\d*\.\s*)?(Command output:\s*)?"
+                    r"(bwrap|sandbox-exec):", str(((e.get("step_update") or {}).get("tool_info")
+                                                   or {}).get("output") or ""))
+           for e in events if (e.get("step_update") or {}).get("tool_name") == "run_command"):
+        meta["sandbox_failed"] = True
     head = "\n".join(x for x in [rest] + errors if x)
-    return (head + "\n" if head else "") + text, meta
+    meta["diagnostics"] = "\n".join(x for x in [partial, head, meta.pop("error_details", "")] if x)
+    return text + ("\n" + head if head else ""), meta
 
 
 def agy_result(found):
@@ -1073,10 +1116,15 @@ def agy_result(found):
             "tokens": {"in": (u.get("input_tokens") or 0) + (u.get("cache_read_tokens") or 0),
                        "cached": u.get("cache_read_tokens") or 0,
                        "out": (u.get("output_tokens") or 0) + (u.get("thinking_tokens") or 0)},
-            "turns": found.get("num_turns")}
+            "turns": found.get("num_turns"), "response": str(text)}
+    denied = [a.get("display_name") or a.get("action") or "?" if isinstance(a, dict) else str(a)
+              for a in found.get("denied_actions") or []]
+    if denied:  # headless agy ends the session on a refused tool and still reports SUCCESS
+        meta["denied"] = denied
     if meta["is_error"]:  # keep the error details (a limit message, say) for classifying
-        details = {k: v for k, v in found.items() if k not in ("response", "usage")}
-        text = json.dumps(details) + ("\n" + str(text) if text else "")
+        details = json.dumps({k: v for k, v in found.items() if k not in ("response", "usage")})
+        meta["error_details"] = details
+        text = (str(text) + "\n" if text else "") + details
     return str(text), meta
 
 
@@ -1112,12 +1160,14 @@ def unwrap_output(output):
                   + (u.get("cache_read_input_tokens") or 0),
                   "cached": u.get("cache_read_input_tokens") or 0, "out": u.get("output_tokens") or 0}
         meta = {"session": found.get("session_id"), "tokens": tokens, "is_error": err,
-                "cost": found.get("total_cost_usd"), "turns": found.get("num_turns")}
+                "cost": found.get("total_cost_usd"), "turns": found.get("num_turns"),
+                "response": str(text), "error_details": str(text) if err else ""}
     elif "response" in found and "conversation_id" in found:  # agy
         text, meta = agy_result(found)
     else:
         return output, {}
-    return ((rest.strip() + "\n" if rest.strip() else "") + str(text)), meta
+    meta["diagnostics"] = "\n".join(x for x in [rest.strip(), meta.pop("error_details", "")] if x)
+    return str(text) + ("\n" + rest.strip() if rest.strip() else ""), meta
 
 
 QUOTA_LINE = re.compile(r"^(.*?\S)\s+(\d{1,3})%", re.M)
@@ -1140,6 +1190,30 @@ def quota_snapshot(proj, agent_name):
 
 
 IDLE_MARK = "[orchestrator] IDLE"
+DENIED_MARK = "[orchestrator] REFUSED"
+
+
+def denied_text(meta):
+    """What a headless agent was refused, from its result: the tools, and the last terminal
+    command it ran (most likely the refused one)."""
+    what = ", ".join(dict.fromkeys(meta.get("denied") or []))
+    cmd = meta.get("last_command")
+    return f"{what} refused" + (f"; last command: `{cmd}`" if cmd else "")
+
+
+def diagnostics(output, meta):
+    """What the CLI said besides the agent's answer (stderr, error events and details), for
+    classifying a failure: an answer that discusses 401s, quotas or sandboxes is not itself a
+    failure. Plain-text CLIs give no way to tell the two apart: all their output counts."""
+    if meta and "diagnostics" in meta:
+        return meta["diagnostics"] + "".join(
+            "\n" + m for m in (TIMEOUT_MARK, IDLE_MARK) if m in output)
+    return output
+
+
+def was_refused(output):
+    """A headless agent stopped because a tool or command it tried isn't allowed."""
+    return "cannot prompt for" in output or DENIED_MARK in output
 
 
 def last_activity(logfile):
@@ -1162,27 +1236,13 @@ def last_activity(logfile):
     return f"step {step.get('step_index')}: {what} ({str(step.get('state', '')).lower()})"
 
 
-def run_agent(proj, agent_name, prompt, label, role="builder"):
+def exec_agent(proj, agent_name, base, cmd, prompt, use_stdin, logfile, cwd, while_waiting=None):
+    """Run an agent CLI with the timeout and idle watchdog, logging to logfile as it goes.
+    Returns (raw output, exit code, start time); while_waiting runs at every poll."""
     spec = proj.cfg["agents"][agent_name]
-    base = with_read_dirs(proj, agent_name, agent_cmd(proj, agent_name, role, label))
-    session = (proj.state.get("sessions") or {}).get(agent_name)
-    resumed = bool(role == "builder" and label == "fix" and proj.cfg.get("resume_builder_session")
-                   and spec.get("resume_args") and session)
-    if resumed:
-        base = base + [a.replace("{session}", session) for a in spec["resume_args"]]
-    prompt = prompt.replace(TERMINAL_SLOT, terminal_text(proj, agent_name, role))
-    settings = json.dumps({"permissions": {"allow": [f"command({c})" for c in review_allowed(proj)]}})
-    cmd = [c.replace("{review_settings}", settings).replace("{prompt}", prompt) for c in base]
-    use_stdin = not any("{prompt}" in c for c in base)
-    ensure_claude_settings(proj)
-    proj.logs.mkdir(parents=True, exist_ok=True)
-    logfile = proj.logs / f"r{proj.state['round']:02d}-{label}-{agent_name}-{dt.datetime.now():%Y%m%d-%H%M%S-%f}.log"
-    log(f"running {agent_name} for {label}{' (resuming its session)' if resumed else ''} "
-        f"(log: {proj.rel(logfile)})")
     timeout = proj.cfg["agent_timeout_minutes"] * 60
     idle = (proj.cfg.get("agent_idle_minutes") or 0) * 60 if spec.get("progress_output") else 0
     poll = float(proj.cfg.get("agent_poll_seconds", 30))
-    quota_before = quota_snapshot(proj, agent_name)
     # The log is written while the agent runs, so `tail -f` shows live progress.
     logfile.write_text(f"$ {' '.join(base)}\n\n--- PROMPT ---\n{prompt}\n\n--- OUTPUT ---\n")
     started, code, proc = now(), None, None
@@ -1190,7 +1250,7 @@ def run_agent(proj, agent_name, prompt, label, role="builder"):
     with open(logfile, "a", buffering=1) as lf:
         try:
             proc = subprocess.Popen(
-                cmd, cwd=proj.root, stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL,
+                cmd, cwd=cwd, stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL,
                 stdout=lf, stderr=subprocess.STDOUT, text=True,
                 env=child_env(proj, spec.get("env"), agent=agent_name),
                 start_new_session=True)  # own process group, so a timeout kills its children too
@@ -1216,8 +1276,8 @@ def run_agent(proj, agent_name, prompt, label, role="builder"):
                     wait = min(poll, left, idle - (now() - quiet_since)) if idle else min(poll, left)
                     code = proc.wait(timeout=max(0.05, wait))
                 except subprocess.TimeoutExpired:
-                    # Long agent calls must not block email replies and digests.
-                    housekeeping(proj)
+                    if while_waiting:
+                        while_waiting()
                     grown = logfile.stat().st_size
                     if grown != size:
                         size, quiet_since = grown, now()
@@ -1231,14 +1291,39 @@ def run_agent(proj, agent_name, prompt, label, role="builder"):
             raise
         lf.write(f"\n[orchestrator] exit={code} after {int(now() - started)}s\n")
     output = logfile.read_text().split("--- OUTPUT ---\n", 1)[1]
-    output = output.rsplit("\n[orchestrator] exit=", 1)[0]
+    return output.rsplit("\n[orchestrator] exit=", 1)[0], code, started
+
+
+def run_agent(proj, agent_name, prompt, label, role="builder"):
+    spec = proj.cfg["agents"][agent_name]
+    base = with_read_dirs(proj, agent_name, agent_cmd(proj, agent_name, role, label))
+    session = (proj.state.get("sessions") or {}).get(agent_name)
+    resumed = bool(role == "builder" and label == "fix" and proj.cfg.get("resume_builder_session")
+                   and spec.get("resume_args") and session)
+    if resumed:
+        base = base + [a.replace("{session}", session) for a in spec["resume_args"]]
+    prompt = prompt.replace(TERMINAL_SLOT, terminal_text(proj, agent_name, role))
+    settings = allow_settings(review_allowed(proj))
+    cmd = [c.replace("{review_settings}", settings).replace("{prompt}", prompt) for c in base]
+    use_stdin = not any("{prompt}" in c for c in base)
+    ensure_claude_settings(proj)
+    proj.logs.mkdir(parents=True, exist_ok=True)
+    logfile = proj.logs / f"r{proj.state['round']:02d}-{label}-{agent_name}-{dt.datetime.now():%Y%m%d-%H%M%S-%f}.log"
+    log(f"running {agent_name} for {label}{' (resuming its session)' if resumed else ''} "
+        f"(log: {proj.rel(logfile)})")
+    quota_before = quota_snapshot(proj, agent_name)
+    output, code, started = exec_agent(proj, agent_name, base, cmd, prompt, use_stdin, logfile,
+                                       proj.root, lambda: housekeeping(proj))
     output, meta = unwrap_output(output)
     if meta:
         with open(logfile, "a") as lf:  # the JSON is one long line; keep the log readable
             lf.write(f"\n--- RESULT (from the JSON output) ---\n{output}\n")
         if meta.get("is_error") and code == 0:
             code = 1
-    kind = classify_failure(proj, output, code)
+    kind = classify_failure(proj, diagnostics(output, meta), code)
+    if meta.get("denied"):  # headless agy stopped at a refused tool: a failure, whatever it says
+        output += f"\n{DENIED_MARK}: {denied_text(meta)}\n"
+        code, kind = code or 1, kind if kind in ("limit", "auth") else "error"
     record_usage(proj, agent_name, role, label, started, code, kind, meta, quota_before)
     if role == "builder":
         sessions = proj.state.setdefault("sessions", {})
@@ -1347,7 +1432,9 @@ def pick_agent(proj, role, skip=()):
 
 
 QUOTE_NOTE = ("NOTE: your previous attempt at this task ended because a terminal command was "
-              "refused, probably because a path in it had unquoted glob characters ([ ] * ?). "
+              "refused: one not on the allowed list, one chained to another (&&, ;, a pipe), or "
+              "one with a path with unquoted glob characters ([ ] * ?). Run one allowed command "
+              "at a time. "
               "Put any such path or argument in single quotes, e.g. "
               "`git diff main...HEAD -- 'src/app/[id]/page.tsx'`.\n\n")
 
@@ -1437,8 +1524,11 @@ def call_role(proj, role, prompt, label, report_path):
         failures += 1
         timed_out = code == -9 and TIMEOUT_MARK in output
         went_idle = code == -9 and IDLE_MARK in output
-        if "cannot prompt for" in output:
+        if was_refused(output):
             why = "it tried a command it isn't allowed to run headless"
+            refused = re.search(re.escape(DENIED_MARK) + r": (.*)", output)
+            if refused:
+                why += f" ({refused.group(1)})"
         elif timed_out:
             why = f"timed out after {proj.cfg['agent_timeout_minutes']} min"
         elif went_idle:
@@ -1451,12 +1541,14 @@ def call_role(proj, role, prompt, label, report_path):
         idle_note = IDLE_NOTE.format(minutes=proj.cfg.get("agent_idle_minutes"))
         if went_idle and idle_note not in notes.get(agent, []):
             notes.setdefault(agent, []).append(idle_note)
-        if role == "reviewer" and "cannot prompt for" in output and not any(
-                QUOTE_NOTE in n for n in notes.values()):
+        if role == "reviewer" and was_refused(output) and not any(
+                QUOTE_NOTE in n for n in notes.get(agent, [])):
             # Usually an allowed command refused for unquoted glob characters in a path:
             # retry once with a reminder before counting towards a handover.
-            notes.setdefault(agent, []).append(QUOTE_NOTE)
-            proj.event(f"retrying {agent} {label} once with a note to quote glob paths")
+            said = re.search(re.escape(DENIED_MARK) + r": (.*)", output)
+            notes.setdefault(agent, []).append(
+                QUOTE_NOTE + (f"(What was refused: {said.group(1)}.)\n\n" if said else ""))
+            proj.event(f"retrying {agent} {label} once with a note on refused commands")
             continue
         if failures >= proj.cfg["max_agent_failures"]:
             if agent not in (primary, override) and not (role == "builder" and kind is None):
@@ -2111,17 +2203,54 @@ def check_mail(proj, force=False):
     proj.save()
 
 
+def file_digest(f):
+    """A short fingerprint of one path: content, executable bit, link target; for a folder
+    (a submodule or nested repository), its commit and status."""
+    try:
+        if f.is_symlink():
+            return "link:" + os.readlink(f)
+        if f.is_dir():
+            return "dir:" + sha((head_commit(f) or "") + git(f, "status", "--porcelain").stdout)
+        if not f.exists():
+            return "deleted"
+        h = hashlib.sha1()
+        with open(f, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return ("x:" if f.stat().st_mode & 0o111 else "") + h.hexdigest()
+    except OSError as e:
+        return f"unreadable:{e.errno}"
+
+
+def work_state(proj, exclude=ORCH_DIR):
+    """{path: status and fingerprint} for every uncommitted or untracked file outside exclude
+    (paths relative to the project, also when it is a subfolder of its repository), plus the
+    HEAD commit and branch: what changed in the working tree, and whether anything did."""
+    out = git(proj.root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--",
+              ".", f":(exclude){exclude}").stdout
+    prefix = git(proj.root, "rev-parse", "--show-prefix").stdout.strip()
+    entries, found, i = out.split("\0"), [], 0
+    while i < len(entries):
+        e = entries[i]
+        if len(e) > 3:
+            found.append((e[:2], e[3:]))
+            if "R" in e[:2] or "C" in e[:2]:  # the old path follows
+                i += 1
+                if i < len(entries) and entries[i]:
+                    found.append(("<-", entries[i]))
+        i += 1
+    branch = git(proj.root, "symbolic-ref", "-q", "HEAD").stdout.strip()
+    state = {":head": f"{head_commit(proj.root) or ''} {branch or '(detached)'}"}
+    for xy, rel in found:
+        rel = rel[len(prefix):] if prefix and rel.startswith(prefix) else rel
+        # the status code too: staging or unstaging a change is a change
+        state[rel] = xy + " " + file_digest(proj.root / rel.rstrip("/"))
+    return state
+
+
 def tree_fingerprint(proj):
-    """Changes whenever the project's files do, committed or not."""
-    paths = ["--", ".", f":(exclude){ORCH_DIR}"]
-    untracked = git(proj.root, "ls-files", "--others", "--exclude-standard", *paths).stdout
-    contents = ""
-    if untracked.strip():  # their contents too, not just their names
-        contents = subprocess.run(["git", "hash-object", "--stdin-paths"], cwd=proj.root,
-                                  input=untracked, capture_output=True, text=True).stdout
-    parts = [head_commit(proj.root) or "", git(proj.root, "diff", "HEAD", *paths).stdout,
-             untracked, contents]
-    return sha("\0".join(parts))
+    """Changes whenever the project's files do, committed or not (orchestrator/ aside)."""
+    return sha(json.dumps(work_state(proj), sort_keys=True))
 
 
 def head_commit(root):
@@ -2643,19 +2772,29 @@ def run_loop(proj):
 
 # ---------------------------------------------------------------- commands
 
+def running_pid(sd):
+    """The pid of a live `run` on the project whose state folder is sd, or None."""
+    try:
+        pid = int((sd / "run.pid").read_text())
+        if pid <= 0:
+            return None
+        os.kill(pid, 0)
+        return pid
+    except PermissionError:  # alive, but another user's (a dedicated orchestrator user)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+
 class Lock:
     def __init__(self, proj):
         self.path = proj.sd / "run.pid"
 
     def __enter__(self):
         self.path.parent.mkdir(exist_ok=True)
-        if self.path.exists():
-            try:
-                pid = int(self.path.read_text())
-                os.kill(pid, 0)
-                sys.exit(f"another orchestrator (pid {pid}) is running on this project")
-            except (ValueError, ProcessLookupError, PermissionError):
-                pass
+        pid = running_pid(self.path.parent)
+        if pid:
+            sys.exit(f"another orchestrator (pid {pid}) is running on this project")
         self.path.write_text(str(os.getpid()))
         return self
 
@@ -2769,6 +2908,12 @@ def cmd_run(args):
             sys.exit("uncommitted changes; commit or stash them first (including orchestrator/SPEC.md), "
                      "on the branch you want the work on:\n  " + "\n  ".join(dirty[:20]))
     check_standards_at_start(proj)
+    if proj.state["status"] == "new":
+        line, suggest = critique_status(proj)
+        if suggest:
+            log(f"spec critique: {line}. An adversarial read of SPEC.md before a run catches "
+                f"wrong paths and hidden traps: `orchestrate.py critique {proj.root}` "
+                "(README \"Spec critique\"). Starting anyway.")
     proj.out.mkdir(parents=True, exist_ok=True)
 
     def on_term(signum, frame):
@@ -2805,12 +2950,344 @@ def check_standards_at_start(proj):
         log(f"{CS_PACKAGE} is enforced: `{standards_cmd(proj)}` runs as part of verify")
 
 
+# ---------------------------------------------------------------- spec critique
+
+CRITIQUE_SETTINGS = json.dumps({"permissions": {"allow": ["command(*)"]},
+                                "enableTerminalSandbox": True})
+SANDBOX_FAILED = re.compile(r"sandbox[^\n]{0,80}\b(unavailable|not available|not supported|"
+                            r"disabled|failed|could not|cannot)\b|\bbwrap:|sandbox-exec:", re.I)
+FINDING_RE = re.compile(r"(?im)^(?:#{1,6}|[-*]|\d+\.)\s*\**C-(\d+)\b[^\n]*?\b(blocker|major|minor)\b")
+VERDICT_RE = re.compile(r"(?im)^\s*(?:#{1,6}\s*|\*\*)verdict\b")
+SANDBOX_TERMINAL = (
+    "TERMINAL: your terminal runs in a sandbox without network access. You may run read-only "
+    "terminal commands, pipes included (git, ls, grep, find without -exec or -delete, wc, ...), "
+    "to search and measure the code. Don't run anything that writes, installs or builds, and "
+    "no git command that changes the working tree, the index or any branch.")
+NO_TERMINAL = ("TERMINAL: you have no terminal in this session. Use your file-reading and "
+               "search tools, which also search the whole repository.")
+
+
+def os_sandbox_present():
+    """Whether the OS facility a terminal sandbox needs exists (macOS sandbox-exec, Linux
+    bubblewrap). Without it, a sandboxed agent may run commands unconfined."""
+    if sys.platform == "darwin":
+        return Path("/usr/bin/sandbox-exec").exists()
+    if sys.platform.startswith("linux"):
+        return shutil.which("bwrap") is not None
+    return False
+
+
+def sandbox_unusable(proj):
+    """Why critique_cmd (any command, in agy's sandbox) can't be used here, or None."""
+    if not proj.cfg.get("critique_sandbox", True):
+        return "critique_sandbox is false"
+    if proj.cfg.get("read_dirs"):
+        # --add-dir would add folders to the sandbox's workspace that the backup doesn't cover
+        return "read_dirs are set, and the sandbox could write to them"
+    if not os_sandbox_present():
+        return "no OS sandbox found (sandbox-exec / bwrap)"
+    return None
+
+
+def critique_plan(proj, agent, sandbox=True):
+    """(base command, settings, terminal text, note) for a critique by agent, or
+    (None, reason, None, None). sandbox=False skips critique_cmd."""
+    spec = proj.cfg["agents"].get(agent) or {}
+    crit, note = spec.get("critique_cmd"), None
+    for key, c in (("critique_cmd", crit), ("review_cmd", spec.get("review_cmd"))):
+        joined = " ".join(c or [])
+        if c and ("--dangerously-skip-permissions" in c or (
+                ("{critique_settings}" in joined or "command(*)" in joined) and "--sandbox" not in c)):
+            return None, f"its {key} allows every command without --sandbox", None, None
+    if crit and "--sandbox" in crit:  # any command, confined to the sandbox
+        why = "a sandbox failed earlier" if not sandbox else sandbox_unusable(proj)
+        if not why:
+            return crit, CRITIQUE_SETTINGS, SANDBOX_TERMINAL, None
+        crit, note = None, f"{agent}: allow list instead of the sandbox ({why})"
+    cmd = crit or spec.get("review_cmd")  # a critique_cmd without --sandbox: read-only, like review_cmd
+    if not cmd:
+        return None, "it has no read-only critique_cmd or review_cmd", None, None
+    if any("{review_settings}" in c for c in cmd):
+        cmds = list(proj.cfg.get("review_allow_commands") or [])  # never the verify command
+        return cmd, allow_settings(cmds), allowlist_terminal(cmds), note
+    return cmd, None, NO_TERMINAL, note
+
+
+BACKUP_MAX_BYTES = 20 * 1024 * 1024  # per file; bigger untracked files aren't backed up
+BACKUPS_KEPT = 5
+
+
+def backup_uncommitted(proj, state, dest):
+    """Copy the uncommitted and untracked files (state from work_state) into dest. Returns
+    what wasn't copied: files over BACKUP_MAX_BYTES, and nested repositories."""
+    skipped = []
+    for rel in state:
+        f = proj.root / rel.rstrip("/")
+        if rel.startswith(":") or not (f.is_symlink() or f.exists()):
+            continue
+        if f.is_dir() and not f.is_symlink():
+            skipped.append(rel)
+            continue
+        try:
+            if not f.is_symlink() and f.stat().st_size > BACKUP_MAX_BYTES:
+                skipped.append(rel)
+                continue
+            (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, dest / rel, follow_symlinks=False)
+        except OSError:
+            skipped.append(rel)
+    return skipped
+
+
+def prune_backups(folder):
+    old = sorted(p for p in folder.iterdir() if p.is_dir())[:-BACKUPS_KEPT] if folder.is_dir() else []
+    for p in old:
+        shutil.rmtree(p, ignore_errors=True)
+
+
+def guarded_extras(proj):
+    """Files outside git status that a command in the project could change to effect: Claude's
+    local settings, the repository's git config, and its hooks (run by later git commands)."""
+    out = {}
+    paths = [proj.root / ".claude" / "settings.local.json"]
+    for name in ("config", "hooks"):
+        g = git(proj.root, "rev-parse", "--git-path", name).stdout.strip()
+        if g:
+            paths.append(Path(g) if os.path.isabs(g) else proj.root / g)
+    for p in paths:
+        files = sorted(x for x in p.rglob("*") if x.is_file()) if p.is_dir() else [p]
+        for f in files:
+            out[f":{proj.rel(f)}"] = file_digest(f)
+    return out
+
+
+def critique_state(proj):
+    return {**work_state(proj, exclude=STATE_DIR), **guarded_extras(proj)}
+
+
+def changed_paths(before, after):
+    return sorted(("HEAD (the current commit or branch)" if k == ":head" else k.lstrip(":"))
+                  for k in set(before) | set(after) if before.get(k) != after.get(k))
+
+
+def critique_result(proj, output, code, meta):
+    """(critique text, None) or (None, why it failed)."""
+    text = (meta.get("response") if meta else output) or ""
+    diag = diagnostics(output, meta)
+    if code == -9:  # stopped by the orchestrator, whatever the last output mentions
+        return None, "timed out" if TIMEOUT_MARK in output else "stopped: no activity"
+    if meta.get("denied"):
+        return None, denied_text(meta)
+    if was_refused(diag):
+        return None, "a command was refused (headless mode cannot prompt for permission)"
+    kind = classify_failure(proj, diag, code)
+    if kind == "limit":
+        return None, "usage limit reached"
+    if kind == "auth":
+        return None, "not logged in"
+    if not text.strip():
+        return None, f"empty response (exit {code})"
+    if kind == "error":
+        return None, f"exit {code}"
+    if not VERDICT_RE.search(text):
+        return None, "no verdict: the critique looks unfinished"
+    return text.strip() + "\n", None
+
+
+def count_findings(text):
+    found = {}
+    for num, sev in FINDING_RE.findall(text):
+        found.setdefault(int(num), sev.lower())
+    return {sev: list(found.values()).count(sev) for sev in ("blocker", "major", "minor")}
+
+
+def critique_agents(proj, first):
+    """first, then its stand-ins; "@other" is the other role's agent from first's point of view."""
+    roles = proj.cfg["roles"]
+    role = "builder" if first == roles.get("builder") and first != roles.get("reviewer") else "reviewer"
+    chain = [first] + fallback_chain(proj, first, role)
+    return [a for a in dict.fromkeys(chain) if a in proj.cfg["agents"]]
+
+
+RETRY_NOTE = ("NOTE: your previous attempt at this critique failed ({why}). {advice} Finish with "
+              "the full critique in the shape asked for.\n\n")
+RETRY_ADVICE = {
+    "allow": ("Run one simple terminal command at a time, only those allowed above, with glob "
+              "paths in single quotes; use your file-reading and search tools for everything else."),
+    "sandbox": "Run read-only commands only, and keep within this folder.",
+    "none": "Use only your file-reading and search tools.",
+}
+FATAL = ("usage limit reached", "not logged in")
+
+
+def cmd_critique(args):
+    load_secrets()  # so child_env also removes the orchestrator's own secrets
+    proj = Project(args.project)
+    if not (proj.dir / "SPEC.md").exists():
+        sys.exit(f"no {ORCH_DIR}/SPEC.md in {proj.root}")
+    if not in_git_repo(proj.root):
+        sys.exit(f"{proj.root} is not a git repository")
+    pid = running_pid(proj.sd)
+    if pid:
+        sys.exit(f"a run (pid {pid}) is in progress on this project; critique the spec "
+                 "before starting a run, not during one")
+    first = args.agent or proj.cfg.get("critique_agent") or proj.cfg["roles"]["reviewer"]
+    if first not in proj.cfg["agents"]:
+        sys.exit(f"unknown agent {first!r}; agents: {', '.join(proj.cfg['agents'])}")
+    failed = [f"{a}: not installed" for a in critique_agents(proj, first) if not agent_installed(proj, a)]
+    agents = [a for a in critique_agents(proj, first) if agent_installed(proj, a)]
+    if not agents:
+        sys.exit("critique: no agent installed (" + "; ".join(failed) + ")")
+    standards = ""
+    if standards_enforced(proj):
+        standards = (f"CODE STANDARDS: this project enforces {CS_PACKAGE} (rules and configs "
+                     f"under .standards/ and {PROTECTED_CONFIGS}; `{standards_cmd(proj)}` must "
+                     "pass). Requirements that would need those rules weakened are a finding.")
+    prompt = render("critique.md", directive=proj.cfg.get("directive") or "", standards=standards)
+    exclude_local_files(proj.root)  # the reports and logs below stay out of git
+    proj.logs.mkdir(parents=True, exist_ok=True)
+    ensure_claude_settings(proj, record=False)
+    digest = spec_sha(proj)  # the spec as critiqued, before any agent could touch it
+    before = critique_state(proj)
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    backup = proj.sd / "critique-backup" / stamp
+    skipped = backup_uncommitted(proj, before, backup)
+    done, changed = False, []
+    try:
+        for agent in agents:
+            sandbox, why, logged = True, None, set()
+            for attempt in (1, 2):
+                base, settings, terminal, plan_note = critique_plan(proj, agent, sandbox)
+                if base is None:
+                    failed.append(f"{agent}: skipped, {settings}")
+                    break
+                if plan_note and plan_note not in logged:
+                    log(plan_note)
+                    logged.add(plan_note)
+                mode = ("sandbox" if settings == CRITIQUE_SETTINGS else "allow" if settings else "none")
+                note = RETRY_NOTE.format(why=why, advice=RETRY_ADVICE[mode]) if why else ""
+                text, why = critique_attempt(proj, agent, base, settings,
+                                             note + prompt.replace(TERMINAL_SLOT, terminal), stamp)
+                if text:
+                    finish_critique(proj, agent, text, failed, digest, stamp)
+                    done = True
+                    break
+                failed.append(f"{agent} (attempt {attempt}): {why}")
+                log(f"{agent} critique failed: {why}")
+                changed = changed_paths(before, critique_state(proj))
+                if changed or why in FATAL:
+                    break  # a changed project isn't critiqued again; see the warning
+                if why == SANDBOX_BROKEN:
+                    sandbox = False  # retry with the allow list, never unconfined
+            if done or changed:
+                break
+    finally:
+        changed = changed_paths(before, critique_state(proj))
+        if not changed:
+            shutil.rmtree(backup, ignore_errors=True)
+        prune_backups(backup.parent)
+    if changed:
+        kept = backup.exists()
+        sys.exit("WARNING: the project changed during the critique: " + ", ".join(changed[:20])
+                 + (f" (+{len(changed) - 20} more)" if len(changed) > 20 else "") + ".\n"
+                 + (f"Your uncommitted files as they were before it are in {proj.rel(backup)}. "
+                    if kept else "No uncommitted files were backed up. " if skipped else
+                    "There were no uncommitted files to back up. ")
+                 + (f"Too large or not files, so not backed up: {', '.join(skipped)}. "
+                    if skipped else "")
+                 + "Check `git status` and `git diff`."
+                 + ("" if done else "\nNo critique was written: " + "; ".join(failed)))
+    if not done:
+        sys.exit("critique failed; no agent produced one:\n  " + "\n  ".join(failed))
+
+
+SANDBOX_BROKEN = "the agent reported its sandbox unusable"
+
+
+def critique_attempt(proj, agent, base, settings, prompt, stamp):
+    if settings != CRITIQUE_SETTINGS:
+        base = with_read_dirs(proj, agent, base)  # never into the any-command sandbox
+    cmd = [c.replace("{critique_settings}", settings or "").replace(
+        "{review_settings}", settings or "").replace("{prompt}", prompt) for c in base]
+    use_stdin = not any("{prompt}" in c for c in base)
+    logfile = proj.logs / f"critique-{agent}-{stamp}-{dt.datetime.now():%H%M%S-%f}.log"
+    log(f"critiquing the spec with {agent} (log: {proj.rel(logfile)})")
+    output, code, _ = exec_agent(proj, agent, base, cmd, prompt, use_stdin, logfile, proj.root)
+    output, meta = unwrap_output(output)
+    if meta:
+        with open(logfile, "a") as lf:
+            lf.write(f"\n--- RESULT (from the JSON output) ---\n{output}\n")
+        if meta.get("is_error") and code == 0:
+            code = 1
+    if settings == CRITIQUE_SETTINGS and (meta.get("sandbox_failed")
+                                          or SANDBOX_FAILED.search(diagnostics(output, meta))):
+        return None, SANDBOX_BROKEN
+    return critique_result(proj, output, code, meta)
+
+
+def spec_sha(proj):
+    return hashlib.sha256((proj.dir / "SPEC.md").read_bytes()).hexdigest()
+
+
+def critique_record_path(proj):
+    return proj.sd / "critique-last.json"
+
+
+def critique_status(proj):
+    """One line on the spec's last critique, and whether the spec changed since; and whether
+    a critique would be worth suggesting (never critiqued, or changed since)."""
+    try:
+        rec = json.loads(critique_record_path(proj).read_text())
+        when, report, digest = ts(float(rec["t"])), rec["report"], rec["spec_sha"]
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return "never run on this project (`critique` before a run)", True
+    try:
+        current = spec_sha(proj)
+    except OSError:
+        return f"last {when} ({report})", False
+    if current != digest:
+        return f"last {when} ({report}); SPEC.md has changed since", True
+    return f"last {when} ({report}); SPEC.md unchanged since", False
+
+
+def finish_critique(proj, agent, text, failed, digest, stamp):
+    out = proj.sd / f"spec-critique-{agent}-{stamp}.md"
+    note = (f"_Critique by {agent}, after: {'; '.join(failed)}._\n\n" if failed else "")
+    out.write_text(note + text)
+    critique_record_path(proj).write_text(json.dumps(
+        {"t": now(), "report": proj.rel(out), "agent": agent, "spec_sha": digest}))
+    counts = count_findings(text)
+    print(f"spec critique by {agent}: {proj.rel(out)}")
+    if failed:
+        print("  (after: " + "; ".join(failed) + ")")
+    print("  findings: " + ", ".join(f"{n} {sev}" for sev, n in counts.items()))
+
+
 def cmd_status(args):
     proj = Project(args.project)
     print(digest_text(proj))
     usage = usage_summary(proj)
     if usage:
         print("\n" + usage)
+
+
+def critique_line(proj):
+    first = proj.cfg.get("critique_agent") or proj.cfg["roles"]["reviewer"]
+    bits = []
+    for a in critique_agents(proj, first):
+        if not agent_installed(proj, a):
+            continue
+        base, settings, _, note = critique_plan(proj, a)
+        if base is None:
+            how = "skipped: " + settings
+        elif settings == CRITIQUE_SETTINGS:
+            how = "terminal sandbox, any command"
+        elif settings:
+            how = "allow list" + (f": {sandbox_unusable(proj)}" if note else "")
+        else:
+            how = "read-only tools"
+        bits.append(f"{a} ({how})")
+    return "spec critique (`critique`): " + (" -> ".join(bits) or "no agent installed")
 
 
 def doctor_text(proj):
@@ -2831,13 +3308,15 @@ def doctor_text(proj):
             bits.append("lighter model for " + ("fix passes" if role == "builder" else "follow-up reviews"))
         if spec.get("progress_output") and cfg.get("agent_idle_minutes"):
             bits.append(f"stopped after {cfg['agent_idle_minutes']} min without output")
-            cmds = [spec.get(k) for k in ("cmd", "review_cmd", "fix_cmd", "followup_review_cmd")]
+            cmds = [spec.get(k) for k in ("cmd", "review_cmd", "fix_cmd", "followup_review_cmd",
+                                          "critique_cmd")]
             if any(c and c[0] == "agy" and "stream-json" not in c for c in cmds):
                 bits.append("WARNING: an agy command lacks --output-format stream-json, so tool "
                             "calls print nothing and a busy agent can look idle")
         return f"{role}: " + "; ".join(bits)
 
-    lines += [agent_line("builder"), agent_line("reviewer")]
+    lines += [agent_line("builder"), agent_line("reviewer"), critique_line(proj),
+              "spec critique: " + critique_status(proj)[0]]
     if cfg.get("resume_builder_session"):
         lines.append("fix passes resume the builder's session (agents with resume_args)")
     vc = verify_cmd(proj)
@@ -3071,7 +3550,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name, fn in (("init", cmd_init), ("run", cmd_run), ("status", cmd_status),
                      ("doctor", cmd_doctor), ("digest", cmd_digest),
-                     ("notify-test", cmd_notify_test)):
+                     ("notify-test", cmd_notify_test), ("critique", cmd_critique)):
         p = sub.add_parser(name)
         p.add_argument("project")
         if name == "init":
@@ -3079,6 +3558,9 @@ def main(argv=None):
             p.add_argument("--reviewer", help="agent that does the adversarial review (default: agy)")
             p.add_argument("--no-standards", action="store_true",
                            help=f"don't adopt {CS_PACKAGE} in a JS/TS project")
+        if name == "critique":
+            p.add_argument("--agent", help="agent to critique with (default: critique_agent, "
+                           "else the reviewer); others stand in if it fails")
         if name == "run":
             p.add_argument("--reset", action="store_true", help="discard state and start over")
         p.set_defaults(fn=fn)

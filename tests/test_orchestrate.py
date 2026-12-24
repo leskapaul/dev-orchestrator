@@ -367,7 +367,7 @@ class TestGuardrails(Base):
         self.assertIn("NOTE: your previous attempt", calls[1])
         self.assertIn("single quotes", calls[1])
         hist = json.dumps(st["history"])
-        self.assertIn("note to quote glob paths", hist)
+        self.assertIn("note on refused commands", hist)
         self.assertNotIn("review instead", hist)
 
     def test_builder_told_to_run_only_targeted_checks(self):
@@ -500,9 +500,11 @@ class TestUnits(unittest.TestCase):
         self.assertIsNone(o.extract_json("```json\n{not json at all\n```"))
 
     def test_read_dirs_become_add_dir_flags(self):
-        p = type("P", (), {"cfg": o.deep_merge(o.DEFAULT_CONFIG, {"read_dirs": ["~/x", "/y"]})})
+        p = type("P", (), {"cfg": o.deep_merge(o.DEFAULT_CONFIG, {"read_dirs": ["~/x", "/y", "../z"]}),
+                           "root": Path("/w/proj")})
         cmd = o.with_read_dirs(p, "agy", ["agy", "--mode", "plan", "-p", "{prompt}"])
-        self.assertEqual(cmd[:5], ["agy", "--add-dir", os.path.expanduser("~/x"), "--add-dir", "/y"])
+        self.assertEqual(cmd[:7], ["agy", "--add-dir", os.path.expanduser("~/x"), "--add-dir", "/y",
+                                   "--add-dir", "/w/z"])  # relative: to the project, not the cwd
         self.assertEqual(cmd[-2:], ["-p", "{prompt}"])
         p.cfg["read_dirs"] = []
         self.assertEqual(o.with_read_dirs(p, "claude", ["claude", "-p"]), ["claude", "-p"])

@@ -532,5 +532,189 @@ class TestDoctor(LoopBase):
         self.assertIn("quota used: Gemini Models Five Hour Limit: 41 percentage points", text)
 
 
+
+# fails until passed.flag exists, printing a parsable failure
+GATED = ("import sys, os\nprint('collected 1 item')\nok = os.path.exists('passed.flag')\n"
+         "print('1 passed' if ok else 'FAILED tests/test_app.py::test_value - assert 1 == 2')\n"
+         "sys.exit(0 if ok else 1)\n")
+
+
+class TestReviewBeforeVerify(LoopBase):
+    def out(self, name):
+        return self.root / "orchestrator/local/out" / name
+
+    def test_finding_is_fixed_before_the_only_verify(self):
+        self.cfg(verify_cmd="true", fail_on_zero_tests=False, review_before_verify=True)
+        self.plan("A", [OK_BUILD, FIXED])
+        self.plan("B", [BUG, CLEAN])
+        st = self.run_it()
+        self.assertEqual(st["status"], "done")
+        self.assertFalse(self.out("verify-r01.txt").exists())  # round 1: reviewed, never verified
+        self.assertTrue(self.out("verify-r02.txt").exists())
+        reviews = calls(self.prompts("B"))
+        self.assertEqual(len(reviews), 2)  # no third review after the passing verify
+        for review in reviews:
+            self.assertIn("hasn't run on this code yet", review)
+            self.assertIn("Don't run the tests or the verification yourself", review)
+        fix = calls(self.prompts("A"))[1]
+        self.assertIn("Verification output: none yet", fix)
+        self.assertNotIn("FAILED TESTS last round", fix)
+
+    def test_clean_review_then_passing_verify_is_done(self):
+        self.cfg(verify_cmd="true", fail_on_zero_tests=False, review_before_verify=True)
+        self.plan("A", [OK_BUILD])
+        self.plan("B", [CLEAN])
+        st = self.run_it()
+        self.assertEqual((st["status"], st["round"]), ("done", 1))
+        self.assertTrue(self.out("verify-r01.txt").exists())
+        self.assertEqual(len(calls(self.prompts("B"))), 1)
+
+    def test_failed_verify_after_a_clean_review(self):
+        self.script("t.py", GATED)
+        self.cfg(verify_cmd=f"{PY} t.py", review_before_verify=True, rerun_failed_cmd=False)
+        self.plan("A", [OK_BUILD, {**OK_BUILD, "write": {"passed.flag": "1"}}])
+        self.plan("B", [CLEAN, CLEAN])
+        st = self.run_it()
+        self.assertEqual((st["status"], st["round"]), ("done", 2))
+        fix = calls(self.prompts("A"))[1]
+        self.assertIn("FAILED TESTS last round", fix)  # the failures go straight back
+        self.assertEqual(len(calls(self.prompts("B"))), 2)  # the fix is reviewed, then verified
+
+    def test_stale_failures_are_not_shown_after_an_unverified_build(self):
+        # round 1 fails verify; round 2's fix is reviewed (finding) before it is verified, so
+        # round 3's fix must not be told round 1's failures are "last round"
+        self.script("t.py", GATED)
+        self.cfg(verify_cmd=f"{PY} t.py", review_before_verify=True, rerun_failed_cmd=False)
+        self.plan("A", [OK_BUILD, FIXED, {**OK_BUILD, "write": {"passed.flag": "1"}}])
+        self.plan("B", [CLEAN, BUG, CLEAN])
+        st = self.run_it()
+        self.assertEqual((st["status"], st["round"]), ("done", 3))
+        fix3 = calls(self.prompts("A"))[2]
+        self.assertNotIn("FAILED TESTS last round", fix3)
+        self.assertIn("Verification output: none yet", fix3)
+
+    def test_auto_uses_the_last_verify_time(self):
+        self.cfg(verify_cmd="true", fail_on_zero_tests=False)
+        p = o.Project(self.root)
+        self.assertFalse(o.review_first(p))  # never measured: verify first
+        o.save_verify_secs(p, 600)
+        self.assertTrue(o.review_first(p))
+        o.save_verify_secs(p, 30)
+        self.assertFalse(o.review_first(p))
+        o.save_verify_secs(p, 600)
+        self.cfg(verify_cmd="false")  # a different command: the old time doesn't apply
+        self.assertFalse(o.review_first(o.Project(self.root)))
+        self.cfg(verify_cmd="true", review_before_verify=False)
+        self.assertFalse(o.review_first(o.Project(self.root)))
+
+    def test_auto_verify_command_keeps_verify_first(self):
+        self.cfg(verify_cmd="auto", review_before_verify=True)
+        p = o.Project(self.root)
+        self.assertFalse(o.review_first(p))  # the reviewer must judge the command by its output
+
+    def test_a_run_records_verify_time_for_the_next(self):
+        self.cfg(verify_cmd="true", fail_on_zero_tests=False)
+        self.plan("A", [OK_BUILD])
+        self.plan("B", [CLEAN])
+        self.run_it()
+        saved = json.loads((self.root / "orchestrator/local/verify-time.json").read_text())
+        self.assertEqual(saved["cmd"], "true")
+
+    def test_unverified_review_gets_no_stale_coverage(self):
+        p = o.Project(self.root)
+        p.state["unverified"] = True
+        self.assertIn("not available yet", o.coverage_text(p, None))
+
+    def test_builders_get_the_self_check(self):
+        implement, fix = o.render("implement.md"), o.render("fix.md")
+        for prompt in (implement, fix):
+            self.assertIn("SELF-CHECK before your final checks and report", prompt)
+        self.assertIn("5. SELF-CHECK", implement)
+        self.assertIn("3. SELF-CHECK", fix)
+
+    def test_fast_failure_does_not_lower_the_verify_time(self):
+        self.cfg(verify_cmd="false", fail_on_zero_tests=False, rerun_failed_cmd=False)
+        p = o.Project(self.root)
+        p.out.mkdir(parents=True, exist_ok=True)
+        o.save_verify_secs(p, 840)
+        o.run_verify(p)  # fails in milliseconds
+        self.assertEqual(o.last_verify_secs(p), 840)
+        self.cfg(verify_cmd="true")
+        p = o.Project(self.root)
+        o.save_verify_secs(p, 840)
+        o.run_verify(p)  # a full pass sets the real time
+        self.assertLess(o.last_verify_secs(p), 60)
+
+    def test_verify_time_survives_reset(self):
+        p = o.Project(self.root)
+        o.save_verify_secs(p, 700)
+        p.out.mkdir(parents=True, exist_ok=True)
+        o.archive_run(p)
+        self.assertEqual(o.last_verify_secs(o.Project(self.root)), 700)
+
+    def test_unreadable_verify_time_is_ignored(self):
+        p = o.Project(self.root)
+        p.sd.mkdir(parents=True, exist_ok=True)
+        for junk in ("[1, 2]", '{"secs": "ten", "cmd": null}', "not json"):
+            o.verify_time_path(p).write_text(junk)
+            self.assertIsNone(o.last_verify_secs(p))
+
+    def test_string_false_turns_it_off(self):
+        self.cfg(verify_cmd="true", review_before_verify="false")
+        p = o.Project(self.root)
+        self.assertFalse(o.review_first(p))
+        self.assertEqual(o.review_first_desc(p), "off")
+        self.cfg(verify_cmd="auto", review_before_verify=True)
+        self.assertTrue(o.review_first_desc(o.Project(self.root)).startswith("off ("))
+
+    def test_reviewer_may_not_run_verify_on_unverified_code(self):
+        self.cfg(verify_cmd="npm test && npm run e2e")
+        p = o.Project(self.root)
+        self.assertIn("npm test", o.review_allowed(p))
+        p.state["unverified"] = True
+        allowed = o.review_allowed(p)
+        self.assertNotIn("npm test", allowed)
+        self.assertNotIn("npm test && npm run e2e", allowed)
+
+    def test_files_changed_during_verify_are_reviewed(self):
+        # autofix writes a file after the clean review: that change must be reviewed too
+        self.script("t.py", GATED)
+        self.cfg(verify_cmd=f"{PY} t.py", review_before_verify=True, rerun_failed_cmd=False,
+                 autofix_cmd="touch passed.flag")
+        self.plan("A", [OK_BUILD])
+        self.plan("B", [CLEAN, CLEAN])
+        st = self.run_it()
+        self.assertEqual((st["status"], st["round"]), ("done", 1))
+        self.assertEqual(len(calls(self.prompts("B"))), 2)
+        self.assertIn("files changed during verify", self.root.joinpath(
+            "orchestrator/local/state.json").read_text())
+
+    def test_fix_that_changes_nothing_stalls_without_another_verify(self):
+        self.script("t.py", GATED)
+        self.cfg(verify_cmd=f"{PY} t.py", review_before_verify=True, rerun_failed_cmd=False)
+        self.plan("A", [OK_BUILD, {"report": {"summary": "nothing to do", "questions": []}}])
+        self.plan("B", [CLEAN])
+        st = self.run_it()
+        self.assertEqual(st["status"], "stalled")
+        self.assertFalse(self.out("verify-r02.txt").exists())
+        self.assertEqual(len(calls(self.prompts("B"))), 1)
+
+    def test_findings_on_the_last_round_are_capped(self):
+        self.cfg(verify_cmd="true", fail_on_zero_tests=False, review_before_verify=True, max_rounds=1)
+        self.plan("A", [OK_BUILD])
+        self.plan("B", [BUG])
+        st = self.run_it()
+        self.assertEqual(st["status"], "capped")
+        self.assertFalse(self.out("verify-r01.txt").exists())
+
+    def test_fix_after_a_clean_review_is_told_not_to_read_it(self):
+        self.script("t.py", GATED)
+        self.cfg(verify_cmd=f"{PY} t.py", review_before_verify=True, rerun_failed_cmd=False)
+        self.plan("A", [OK_BUILD, {**OK_BUILD, "write": {"passed.flag": "1"}}])
+        self.plan("B", [CLEAN, CLEAN])
+        self.run_it()
+        self.assertIn("clean: no actionable findings, so don't read it", calls(self.prompts("A"))[1])
+
+
 if __name__ == "__main__":
     unittest.main()

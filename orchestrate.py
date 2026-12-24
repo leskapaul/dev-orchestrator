@@ -146,6 +146,11 @@ DEFAULT_CONFIG = {
                   "agy-claude": ["@other"]},
     # review even when verify failed? false: go straight to a fix pass, review once it's green
     "review_when_verify_fails": False,
+    # review each build before verifying it, so findings are fixed before the slow step and a
+    # clean review plus a passing verify finishes the run. "auto": when verify last took at
+    # least review_before_verify_minutes; true / false: always / never
+    "review_before_verify": "auto",
+    "review_before_verify_minutes": 5,
     # the review prompt includes the diff when it has at most this many lines
     "review_diff_max_lines": 1500,
     "review_diff_max_chars": 60000,  # ~15k tokens; also keeps the prompt within argv limits
@@ -335,7 +340,8 @@ def child_env(proj, extra=None, agent=None):
 TERMINAL_SLOT = "\x00TERMINAL\x00"  # filled per agent in run_agent; never occurs in file text
 
 
-SHARED_PROMPTS = {"test_layers": "test-layers.md", "structure": "structure.md"}
+SHARED_PROMPTS = {"test_layers": "test-layers.md", "structure": "structure.md",
+                  "self_check": "self-check.md"}
 
 
 def render(template_name, **vars_):
@@ -942,7 +948,7 @@ def light_fix_ok(proj):
     last = proj.state.get("last_review")
     if not last:  # nothing reviewed yet: the implement pass may be far from done
         return False
-    if proj.state.get("verify_fail_streak", 0) >= 2:
+    if proj.state.get("verify_fail_streak", 0) >= 2 and not proj.state.get("unverified"):
         return False
 
     def titles(r):
@@ -975,7 +981,7 @@ def agent_cmd(proj, agent_name, role, label=None):
 def review_allowed(proj):
     cmds = list(proj.cfg.get("review_allow_commands") or [])
     vc = verify_cmd(proj)
-    if vc:
+    if vc and not getattr(proj, "state", {}).get("unverified"):  # before verify, the orchestrator runs it next
         cmds.append(vc)
         cmds += [part.strip() for part in re.split(r"&&|;", vc) if part.strip()]
     if standards_enforced(proj):
@@ -1590,7 +1596,82 @@ def run_verify(proj):
         if scode != 0:
             code = scode
     path.write_text(text)
+    elapsed, known = now() - started, last_verify_secs(proj)
+    # a full pass sets the time; a failure (often early: a type error after 5 s) may only
+    # raise it, and a timeout says nothing about how long verify normally takes
+    if code == 0 or (code != -9 and (known is None or elapsed > known)):
+        save_verify_secs(proj, elapsed)
     return code == 0, path
+
+
+def verify_time_path(proj):
+    return proj.sd / "verify-time.json"
+
+
+def save_verify_secs(proj, secs):
+    path = verify_time_path(proj)
+    try:
+        proj.sd.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"secs": round(secs), "cmd": verify_cmd(proj)}))
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def last_verify_secs(proj):
+    """How long the current verify command took last time, in this run or an earlier one."""
+    try:
+        d = json.loads(verify_time_path(proj).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict) or d.get("cmd") != verify_cmd(proj):
+        return None
+    secs = d.get("secs")
+    return secs if isinstance(secs, (int, float)) and not isinstance(secs, bool) else None
+
+
+def review_first(proj):
+    """Review a build before verifying it? Worth it when verify is slow: findings are then
+    fixed before verify, and a clean review plus a passing verify ends the run."""
+    if review_first_blocked(proj):
+        return False
+    setting = tristate(proj.cfg.get("review_before_verify", "auto"))
+    if setting == "auto":
+        secs = last_verify_secs(proj)
+        return secs is not None and secs >= review_first_minutes(proj) * 60
+    return setting
+
+
+def review_first_blocked(proj):
+    if not verify_cmd(proj):
+        return "no verify command"
+    if is_auto(proj) and not proj.state.get("verify_frozen"):
+        # the reviewer has to judge a builder-chosen command by its output
+        return "the verify command isn't accepted yet"
+    return None
+
+
+def review_first_minutes(proj):
+    raw = proj.cfg.get("review_before_verify_minutes")
+    try:
+        return 5.0 if raw is None else float(raw)
+    except (TypeError, ValueError):
+        return 5.0
+
+
+def review_first_desc(proj):
+    setting = tristate(proj.cfg.get("review_before_verify", "auto"))
+    blocked = review_first_blocked(proj)
+    if setting is False or blocked:
+        return "off" + (f" ({blocked})" if blocked and setting is not False else "")
+    if setting is True:
+        return "on"
+    secs = last_verify_secs(proj)
+    seen = (f"verify last took {secs / 60:.1f} min" if secs is not None
+            else "verify not timed yet")
+    return (f"{'on' if review_first(proj) else 'off'} (auto: {seen}; "
+            f"threshold {review_first_minutes(proj):g} min)")
 
 
 def flaky_key(f):
@@ -1776,6 +1857,9 @@ def verify_input(proj, path):
     """The fix prompt's line about last round's verify output. When it passed there is
     nothing in it to fix, so the builder is told not to spend context reading it."""
     passed = proj.state.get("verify_passed")
+    if proj.state.get("unverified"):
+        return ("Verification output: none yet. The last build was reviewed before being "
+                "verified; the orchestrator verifies once a review is clean.")
     if not path.exists() or passed is None:
         return "Verification output: none (no verify command ran last round)."
     if passed is False:
@@ -1816,7 +1900,9 @@ def phase_build(proj, kind):
     prev_review = proj.out / f"review-r{r - 1:02d}.json"
     prev_verify = proj.out / f"verify-r{r - 1:02d}.txt"
     last = proj.state.get("last_review")
-    if prev_review.exists():
+    if prev_review.exists() and kind == "fix" and not previous_findings(proj, r - 1):
+        review_ref = f"{proj.rel(prev_review)} (clean: no actionable findings, so don't read it)"
+    elif prev_review.exists():
         review_ref = proj.rel(prev_review)
     elif kind == "fix" and proj.state.get("verify_passed") is False:
         older = proj.out / f"review-r{last['round']:02d}.json" if last else None
@@ -2028,8 +2114,13 @@ def check_mail(proj, force=False):
 def tree_fingerprint(proj):
     """Changes whenever the project's files do, committed or not."""
     paths = ["--", ".", f":(exclude){ORCH_DIR}"]
+    untracked = git(proj.root, "ls-files", "--others", "--exclude-standard", *paths).stdout
+    contents = ""
+    if untracked.strip():  # their contents too, not just their names
+        contents = subprocess.run(["git", "hash-object", "--stdin-paths"], cwd=proj.root,
+                                  input=untracked, capture_output=True, text=True).stdout
     parts = [head_commit(proj.root) or "", git(proj.root, "diff", "HEAD", *paths).stdout,
-             git(proj.root, "ls-files", "--others", "--exclude-standard", *paths).stdout]
+             untracked, contents]
     return sha("\0".join(parts))
 
 
@@ -2200,6 +2291,9 @@ def coverage_text(proj, base):
     if setting is False:
         return None
     since = proj.state.get("verify_started") or 0
+    if proj.state.get("unverified") and not proj.cfg.get("coverage_cmd"):
+        return ("Coverage of the changed lines: not available yet; verify, which writes the "
+                "coverage report, runs after this review.")
     if proj.cfg.get("coverage_cmd"):
         since = now()
         log(f"coverage: {proj.cfg['coverage_cmd']}")
@@ -2297,13 +2391,21 @@ def checks_block(proj):
 def failures_block(proj):
     """The failed tests, for a fix pass after a failed verify."""
     fails = proj.state.get("verify_failures") or []
-    if proj.state.get("verify_passed") is not False or not fails:
-        return ""
+    if proj.state.get("verify_passed") is not False or not fails or proj.state.get("unverified"):
+        return ""  # (unverified: those failures predate the last build, which may fix them)
     return ("FAILED TESTS last round (parsed; the full output is in the verify file):\n"
             + checks.failure_list(fails))
 
 
 def review_verify_line(proj, path):
+    if proj.state.get("unverified"):
+        vc = verify_cmd(proj)
+        return (f"- verification (`{vc}`) hasn't run on this code yet: the orchestrator runs it "
+                "once a review is clean, and any failures go straight back to the builder. "
+                "Don't run the tests or the verification yourself, and don't guess at test "
+                "results. Check that the tests the spec asks for exist, test the right things, "
+                f"aren't skipped, and will be picked up by `{vc}` (file names, folders, any "
+                "filters in its config)")
     passed = proj.state.get("verify_passed")
     if passed is None:
         return "- no verification command ran, so check that the tests the spec asks for exist"
@@ -2315,6 +2417,7 @@ def review_verify_line(proj, path):
 
 def phase_review(proj):
     r = proj.state["round"]
+    tree = tree_fingerprint(proj)  # before any check or agent could touch a file
     report_path = proj.out / f"review-r{r:02d}.json"
     verify_path = proj.out / f"verify-r{r:02d}.txt"
     prompt = render("review.md", round=r, report_path=proj.rel(report_path),
@@ -2327,6 +2430,7 @@ def phase_review(proj):
     if report is None:
         return None
     proj.state["last_review"] = {"round": r, "commit": head_commit(proj.root)}
+    proj.state["reviewed_tree"] = tree
     findings = report.get("findings") or []
     if is_auto(proj) and not proj.state.get("verify_frozen"):
         cmd = verify_cmd(proj)
@@ -2453,16 +2557,46 @@ def run_loop(proj):
         if phase in ("implement", "fix"):
             if not phase_build(proj, phase):
                 return finish(proj, "failed", f"{phase} failed repeatedly; see logs")
-            s["phase"] = "verify"
+            s["clean_review_tree"] = None
+            if (phase == "fix" and s.get("failed_tree") and not answered_unapplied(proj)
+                    and not proj.cfg.get("review_when_verify_fails")
+                    and s["failed_tree"] == tree_fingerprint(proj)):
+                finish(proj, "stalled", "verification keeps failing and the last fix pass "
+                                        "changed nothing")
+                continue
+            if review_first(proj):
+                s["unverified"] = True
+                s["phase"] = "review"
+                proj.event(f"reviewing before verify: {review_first_desc(proj)}")
+            else:
+                s["phase"] = "verify"
         elif phase == "verify":
             s.pop("flaky_round", None)
             passed, path = run_verify(proj)
             if passed is False:
                 passed, path = recover_verify(proj, path)
             s["verify_passed"] = passed
+            s["unverified"] = False
             s["verify_fail_streak"] = s.get("verify_fail_streak", 0) + 1 if passed is False else 0
             proj.event(f"verify: {'no command' if passed is None else ('PASS' if passed else 'FAIL')}")
             s["phase"] = "review"
+            clean_tree = s.pop("clean_review_tree", None)
+            if passed is True and clean_tree:
+                if clean_tree != tree_fingerprint(proj):
+                    proj.event("files changed during verify; reviewing them before finishing")
+                elif not answered_unapplied(proj):
+                    # the review before verify found nothing, and verify changed nothing
+                    finish(proj, "done", converged_message(proj))
+                    continue
+                elif s["round"] >= proj.cfg["max_rounds"]:
+                    finish(proj, "capped", f"hit max_rounds={proj.cfg['max_rounds']} with "
+                                           "answered questions not yet applied")
+                    continue
+                else:  # reviewed and verified: only the answers are left, no second review
+                    s["round"] += 1
+                    s["phase"] = "fix"
+                    proj.save()
+                    continue
             tree = tree_fingerprint(proj)
             unchanged = passed is False and s.get("failed_tree") == tree
             s["failed_tree"] = tree if passed is False else None
@@ -2483,6 +2617,11 @@ def run_loop(proj):
             actionable = phase_review(proj)
             if actionable is None:
                 return finish(proj, "failed", "review failed repeatedly; see logs")
+            if not actionable and s.get("unverified") and not answered_unapplied(proj):
+                s["clean_review_tree"] = s.get("reviewed_tree")
+                s["phase"] = "verify"
+                proj.save()
+                continue
             verify_ok = s.get("verify_passed") is not False
             if not actionable and verify_ok and not answered_unapplied(proj):
                 finish(proj, "done", converged_message(proj))
@@ -2723,6 +2862,7 @@ def doctor_text(proj):
     else:
         lines.append(f"rerun of failed tests: `{rr}`")
     lines.append("autofix after a failed verify: " + (f"`{cfg['autofix_cmd']}`" if cfg.get("autofix_cmd") else "off"))
+    lines.append("review before verify: " + review_first_desc(proj))
     cs = tristate(cfg.get("code_standards", "auto"))
     lines.append(f"code standards: {'off' if cs is False else inspect_code_standards(root)[0]}")
     lines.append("reviewer gets: the diff, protected-config changes"
@@ -2738,7 +2878,9 @@ def doctor_text(proj):
             f"report found ({', '.join(proj.rel(f) for f in found[:2])}); used when verify rewrites it"
             if found else "no coverage report found; have verify write one (lcov, istanbul JSON, "
                           "Cobertura, coverage.py JSON, Go coverprofile)")
-            + (f"; produced by `{cfg['coverage_cmd']}`" if cfg.get("coverage_cmd") else ""))
+            + (f"; produced by `{cfg['coverage_cmd']}`" if cfg.get("coverage_cmd") else "")
+            + ("; reviews before verify don't see it (set coverage_cmd for that)"
+               if review_first(proj) and not cfg.get("coverage_cmd") else ""))
     if cfg.get("review_auto_checks"):
         lines.append("gitleaks: " + ("on" if shutil.which("gitleaks") else "not installed"))
         sg = next((c for c in SEMGREP_CONFIGS if (root / c).exists()), None)

@@ -23,9 +23,10 @@ That covers anything outside this repository: installing global packages or tool
 Do this:
 1. Fix every actionable finding, any verification failures, and apply the answers above. If you judge that a finding is wrong, don't apply it; say why in orchestrator/STATUS.md.
 2. Don't gold-plate: change only what the findings, failures and answers require. Tests and code you add or change while fixing follow the TEST LAYERS and STRUCTURE rules above.
-3. Run the tests and checks relevant to what you changed (new or affected test files, typecheck, linters). Don't run the whole verification command more than once: the orchestrator runs it (and the code-standards gate, if enforced) as soon as you finish, and its output comes back to you in the next round. Finish and report rather than waiting on long full-suite runs. Update orchestrator/STATUS.md (tasks, state, test results, which findings you fixed or rejected).
-4. If something new turns out to be genuinely ambiguous, pick the conservative option and add a question to your report.
-5. Don't edit orchestrator/QUESTIONS.md or anything under orchestrator/local/ except the report file below.
+3. {{self_check}}
+4. Run the tests and checks relevant to what you changed (new or affected test files, typecheck, linters). Don't run the whole verification command more than once: the orchestrator runs it (and the code-standards gate, if enforced) after you finish, or once a review of your work is clean, and any failures come back to you. Finish and report rather than waiting on long full-suite runs. Update orchestrator/STATUS.md (tasks, state, test results, which findings you fixed or rejected).
+5. If something new turns out to be genuinely ambiguous, pick the conservative option and add a question to your report.
+6. Don't edit orchestrator/QUESTIONS.md or anything under orchestrator/local/ except the report file below.
 
 When finished, write a JSON report to `{{report_path}}` in exactly this shape:
 {"summary": "<2-4 sentences: what you fixed, what you rejected and why, test status>", "questions": ["<self-contained question>"], "approvals": [{"action": "<exact command or change outside this directory>", "reason": "<why it is needed>"}]}

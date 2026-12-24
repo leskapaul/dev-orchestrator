@@ -18,6 +18,10 @@ stop when: review finds nothing actionable AND verify passes      → done
            review repeats an earlier set of findings              → stalled
            max_rounds reached                                     → capped
            an agent fails repeatedly                              → failed
+
+when verify is slow (review_before_verify), each build is reviewed before it is verified:
+round 1:  implement → review → (findings? fix → review …) → verify
+stop when: a review finds nothing actionable AND the verify after it passes → done
 ```
 
 The full verification runs once per round, in the verify step. Builders are told to run only
@@ -27,7 +31,7 @@ code-standards gate) over and over: that duplicated the verify step and made lon
 round where the builder first sets up the verify command, it must still get that command
 working.
 
-Reviews are kept cheap in two more ways:
+Reviews and rounds are kept cheap in more ways:
 - **The reviewer is told what changed.** The first review gets the commit the run started from,
   the changed files and the diff (within `review_diff_max_lines` / `review_diff_max_chars`;
   otherwise just the file list). Later reviews are follow-ups: they get the previous review's
@@ -41,6 +45,24 @@ Reviews are kept cheap in two more ways:
 - **Follow-up reviews and fix passes use a lighter model** where the agent defines one
   (`followup_review_cmd`, `fix_cmd`; Sonnet for `claude` and `agy-claude` by default). The
   full model takes over when a review repeats an earlier finding, or verify fails twice running.
+- **Review before verify when verify is slow.** With `review_before_verify: "auto"` (the
+  default), once a run has seen verify take at least `review_before_verify_minutes` (5), each
+  build is reviewed first and verified only once a review comes back clean; a passing verify
+  then ends the run without another review. A finding is fixed before the slow step instead of
+  costing a verify of its own: a run whose first review has one finding needs one verify, not
+  two. Failures still go straight back to the builder, and that fix is reviewed, then verified.
+  The cost is that these reviews can't see test results or coverage: they're told verify
+  hasn't run yet, must not run it themselves, and check that the tests the spec asks for
+  exist, look right and will be picked up by the verify command. If files change during verify
+  (e.g. `autofix_cmd`), those changes are reviewed before the run can finish. A fix pass that
+  changes nothing after a failed verify stops the run as `stalled` straight away. The time is
+  kept in `orchestrator/local/verify-time.json`, so later runs start this way from round 1; a
+  full pass sets it, while a failure (often an early one) can only raise it.
+  `true` / `false` force it on or off. It stays off while the reviewer still has to accept a
+  builder-chosen (`auto`) verify command.
+- **Builders check their own work first.** Before reporting, they read their own diff as a
+  reviewer would: copied rules, tests at the wrong layer, unfinished work
+  (`prompts/self-check.md`). Each finding caught there saves a whole round.
 - **No review while verify fails.** The failures are the builder's next job anyway, so the
   run goes straight to a fix pass (pointed at the latest review's findings too) and reviews
   once verify passes. If a fix pass changes nothing and verify still fails, the run stops as
@@ -407,6 +429,8 @@ failure. Check `orchestrator/local/logs/` for the real text and add a pattern to
 | `check_output_max_chars`, `check_timeout_minutes` | 4000, 10 | per check |
 | `final_checks`, `final_check_timeout_minutes` | `[]`, 60 | run once when a run finishes `done` |
 | `review_when_verify_fails` | false | false: a failed verify goes straight to a fix pass |
+| `review_before_verify` | "auto" | review each build before verifying it: "auto" when verify last took at least `review_before_verify_minutes`; true / false |
+| `review_before_verify_minutes` | 5 | the "auto" threshold |
 | `review_diff_max_lines`, `review_diff_max_chars` | 1500, 60000 | the review prompt includes the diff up to this size |
 | `wait_for_answers_hours` | 24 | keep polling `orchestrator/QUESTIONS.md` and email after finishing |
 | `directive` | your sentence | included in every prompt |
